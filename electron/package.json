@@ -1,0 +1,23 @@
+{
+  "name": "customer-call-workbench",
+  "productName": "成分知了",
+  "version": "2.1.1",
+  "private": true,
+  "main": "main.cjs",
+  "scripts": {
+    "build:ui": "node node_modules/vite/bin/vite.js build --config vite.config.mjs",
+    "start": "node node_modules/electron/cli.js .",
+    "package:win": "node build.cjs"
+  },
+  "dependencies": {
+    "lucide-react": "^0.577.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@electron/asar": "^4.0.1",
+    "electron": "45.3.4",
+    "rcedit": "^5.0.2",
+    "vite": "^8.3.8"
+  }
+}

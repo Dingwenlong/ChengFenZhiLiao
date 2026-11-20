@@ -1,0 +1,72 @@
+import React from 'react';
+import { AudioLines, Copy, Mic, Phone, PhoneCall, PhoneOff, ShieldCheck } from 'lucide-react';
+import { Btn, mask, outcome, request } from './shared';
+
+const results = Object.entries(outcome).filter(([key]) => key !== 'active');
+const disconnectedOutcomes = new Set(['no_answer', 'busy', 'failed']);
+
+export default function CallControls({ s, act, dialog, showContact = false }) {
+  const call = s.active;
+  if (!call) return null;
+
+  function markCall(connected) {
+    dialog({
+      title: connected ? '确认本通已接通' : '确认本通已拨出',
+      hint: connected ? '请以电话接通或对方应答为准。' : '请以手机已经发起本次呼叫为准。',
+      confirm: connected ? '已确认接通' : '已确认拨出',
+      submit: () => request(connected ? 'mark_connected' : 'mark_dialed', {}),
+    });
+  }
+
+  function confirmConsent() {
+    dialog({
+      title: '登记本次通话同意',
+      hint: '已向客户说明 AI 参与、双方录音、云端处理用途与保存期限。',
+      fields: [{ key: 'consent', type: 'checkbox', label: '客户已明确同意本次 AI、录音及云端处理', required: true }],
+      confirm: '登记同意', submit: () => request('consent'),
+    });
+  }
+
+  function finish() {
+    const connected = Boolean(call.connected_at);
+    const impliesAnswer = value => ['connected','remote_hangup'].includes(value.outcome);
+    const canConfirm = value => value.outcome && !disconnectedOutcomes.has(value.outcome) && !impliesAnswer(value) && !connected;
+    const answered = value => Boolean(value.outcome && !disconnectedOutcomes.has(value.outcome) &&
+      (connected || impliesAnswer(value) || (canConfirm(value) && value.connected)));
+    const options = results.filter(([key]) => !connected || !disconnectedOutcomes.has(key));
+    dialog({
+      title: '保存本次通话结果', hint: '请按实际通话状态登记。成交须由坐席确认。',
+      fields: [
+        { key:'outcome', label:'通话结果', type:'select', required:true, initial:s.disposition || '',
+          options:s.disposition ? options.filter(([key]) => key === s.disposition) : [['','选择处理结果'], ...options] },
+        { key:'connected', type:'checkbox', label:'本通实际已接通', when:canConfirm },
+        { key:'converted', type:'checkbox', label:'已成交（已核实本通成交）', when:answered },
+        { key:'ended', type:'checkbox', label:'已确认本次通话结束或未接通', required:true },
+      ],
+      confirm:'保存并结束',
+      submit:value => request('finish', { outcome:value.outcome, connected:answered(value), converted:Boolean(answered(value) && value.converted) }),
+    });
+  }
+
+  return <section className="live-strip" aria-label="本通操作">
+    {showContact && <div className="active-customer">
+      <strong>{call.name || '本次联系人'}</strong><span>{mask(call.phone)}</span>
+      <Btn kind="quiet" icon={Copy} onClick={() => act(() => window.desk.copyActiveNumber(), '当前号码已复制。')}>复制号码</Btn>
+    </div>}
+    <div className="live-meta">
+      <span><i className={'small-dot '+(call.recording_consent ? 'allowed' : 'pending')}/>{call.recording_consent ? '本通已获同意' : '等待登记本次同意'}</span>
+      <span>{call.connected_at ? '已接通' : call.dialed_at ? '已拨出 · 待接通' : '准备拨号'}</span>
+      <span>{s.recording ? '正在录音' : '未录音'}</span><span>{s.bot ? 'AI 对话中' : 'AI 已停止'}</span>
+    </div>
+    <div className="flow-actions">
+      {!call.dialed_at && <Btn icon={PhoneCall} onClick={() => markCall(false)}>确认已拨出</Btn>}
+      {!call.connected_at && <Btn icon={Phone} kind="primary" onClick={() => markCall(true)}>确认已接通</Btn>}
+      {call.recording_consent ? <>
+        <Btn icon={Mic} disabled={!s.recording && Boolean(call.recording)} onClick={() => act(() => request(s.recording ? 'record_stop' : 'record_start'))}>{s.recording ? '停止录音' : '开始录音'}</Btn>
+        <Btn icon={AudioLines} kind="primary" onClick={() => act(() => request(s.bot ? 'bot_stop' : 'bot_start'))}>{s.bot ? '停止 AI' : '开启 AI 对话'}</Btn>
+        <Btn kind="quiet" onClick={() => act(() => request('revoke'), '已撤回本次同意并停止采集。')}>客户撤回同意</Btn>
+      </> : <Btn icon={ShieldCheck} disabled={!call.connected_at} kind="primary" onClick={confirmConsent}>登记本次同意</Btn>}
+      <Btn icon={PhoneOff} onClick={finish}>登记通话结果</Btn>
+    </div>
+  </section>;
+}

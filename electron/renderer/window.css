@@ -1,0 +1,142 @@
+/* Keep desktop chrome outside the scrollable workspace. */
+:root {
+  --header-height: 68px;
+  --scroll-thumb: #b2b2b2;
+  --scroll-thumb-hover: #888888;
+  --scroll-thumb-active: #626262;
+}
+html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
+.app-shell { height: 100%; min-height: 0; overflow: hidden; }
+.global-nav {
+  height: var(--header-height);
+  min-height: var(--header-height);
+  padding-inline: clamp(20px,3.5vw,60px) 0;
+  gap: clamp(12px,2.2vw,40px);
+  user-select: none;
+  app-region: drag;
+  -webkit-app-region: drag;
+}
+.global-nav .brand { flex: 0 0 auto; }
+.global-nav nav, .global-nav button, .window-controls {
+  app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+.global-nav .settings-btn { flex: 0 0 auto; }
+.app-utilities {
+  margin-left: auto;
+  display: flex;
+  gap: 5px;
+  align-items: center;
+}
+.app-utilities .settings-btn { margin-left: 0; }
+.call-outcomes { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.window-controls {
+  align-self: flex-start;
+  flex: 0 0 auto;
+  display: flex;
+  gap: 0;
+  color: #414141;
+}
+.window-controls[data-focused=false] { color: #777777; }
+.window-action {
+  width: 43px;
+  height: 34px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: none;
+  border-radius: 0;
+  color: inherit;
+  background: transparent;
+}
+.window-action:hover { background: #e6e6e6; color: var(--ink); }
+.window-action:active { background: #d8d8d8; }
+.window-close:hover { color: white; background: #303030; }
+.window-close:active { color: white; background: #151515; }
+.window-action:focus-visible { outline-offset: -3px; }
+.handoff { flex: 0 0 auto; }
+
+/* A pane owns its overflow. Page headers and chat composer stay in the frame. */
+.desk-page { flex: 1 1 0; min-height: 0; overflow: hidden auto; }
+.desk-hero,.call-sheet,.desk-roster { flex-shrink: 0; }
+.page-body {
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  padding-bottom: clamp(16px,2.6vh,32px);
+}
+.page-head, .tabs-row, .rehearsal-right > .sub-head, .ask { flex: 0 0 auto; }
+.page-body > .library-split, .page-body > .rehearsal {
+  flex: 1 1 0;
+  height: auto;
+  min-height: 0;
+  grid-template-rows: minmax(0,1fr);
+}
+.index-panel, .rehearsal-right { min-height: 0; overflow: hidden; }
+.index-panel > .search, .index-panel > select { flex-shrink: 0; }
+.index-items, .reader, .rehearsal-left, .chat-area, .drawer-list {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.reader, .rehearsal-left { overflow-wrap: anywhere; }
+.settings-grid { flex: 1 1 0; min-height: 0; overflow: hidden auto; align-items: start; }
+.settings-grid .setting-block { min-width: 0; }
+.settings-grid select, .settings-grid input { max-width: 100%; }
+.desk-page .drawer-cover, .scrim { top: var(--header-height); }
+.drawer { min-height: 0; }
+.dialog { max-height: 100%; }
+.app-shell:has(.drawer-cover,.scrim) .global-nav :is(nav,.app-utilities) { pointer-events: none; }
+
+/* A wider hit target surrounds the narrow, inset thumb. */
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-track, *::-webkit-scrollbar-corner { background: transparent; }
+*::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+*::-webkit-scrollbar-thumb {
+  min-height: 32px;
+  min-width: 32px;
+  border: 3px solid transparent;
+  border-radius: 12px;
+  background-color: var(--scroll-thumb);
+  background-clip: padding-box;
+}
+*::-webkit-scrollbar-thumb:hover { background-color: var(--scroll-thumb-hover); border-width: 2px; }
+*::-webkit-scrollbar-thumb:active { background-color: var(--scroll-thumb-active); border-width: 2px; }
+
+@media (max-width:900px) {
+  .global-nav { padding-left: 18px; gap: 12px; }
+  .global-nav nav button { padding-inline: 10px; }
+  .window-action { width: 36px; }
+}
+@media (max-width:730px) {
+  :root { --header-height: 56px; }
+  .global-nav { padding-left: 10px; gap: 7px; }
+  .global-nav .brand { gap: 6px; font-size: 15px; }
+  .global-nav .brand > span:last-child { display: inline; }
+  .brand-mark { border: 0; padding: 0; }
+  .brand-mark svg { width: 18px; }
+  .global-nav nav { min-width: 0; gap: 0; overflow-x: auto; }
+  .global-nav nav button { padding: 7px; font-size: 13px; }
+  .window-action { width: 29px; height: 31px; }
+  .page-head { flex-wrap: wrap; }
+}
+/* At large zoom or an unusually short work area, stack both columns into a
+   single scrolling page instead of leaving unusably short internal panes. */
+@media (max-width:640px), (max-height:520px) {
+  .page-body { display: block; overflow: hidden auto; }
+  .page-body > .library-split, .page-body > .rehearsal { display: block; height: auto; }
+  .index-panel, .rehearsal-left { border-right: 0; border-bottom: 1px solid var(--line); }
+  .index-items { max-height: 32vh; }
+  .reader, .rehearsal-left, .rehearsal-right, .settings-grid { overflow: visible; }
+  .chat-area { min-height: 80px; max-height: 50vh; }
+  .hero-actions { flex-wrap: wrap; }
+  .desk-hero h1 { white-space: normal; }
+}
+@media (forced-colors:active) {
+  .window-action { color: ButtonText; }
+  .window-action:hover { color: HighlightText; background: Highlight; forced-color-adjust: none; }
+  * { scrollbar-color: auto; }
+  *::-webkit-scrollbar-thumb { background: ButtonText; border-color: Canvas; }
+}
