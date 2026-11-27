@@ -1,13 +1,15 @@
 const { app, BrowserWindow, clipboard, dialog, ipcMain, session, shell } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const { fileURLToPath } = require('node:url');
 
 const applicationTitle = '成分知了';
 const entry = path.join(__dirname, 'ui-dist', 'index.html');
-const exposed = new Set(['snapshot','activity','product_detail','preview','profile','permission','make_queue','start_call','mark_dialed','mark_connected','consent','revoke','record_start','record_stop','bot_start','bot_stop','finish','call_detail','delete_media','devices','settings','process']);
+const exposed = new Set(['snapshot','activity','product_detail','preview','profile','permission','make_queue','start_call','mark_dialed','mark_connected','consent','revoke','record_start','record_stop','bot_start','bot_stop','sdk_demo_turn','handoff','finish','call_detail','delete_media','devices','settings','process']);
 const templates = new Map([
   ['contacts',['客户导入模板','姓名,手机号']],
   ['profiles',['客户初配资料模板','手机号,客户需求标签,资料来源,预选产品编号']],
@@ -27,7 +29,8 @@ function terminateRequests(message) {
 function startEngine() {
   const exe = app.isPackaged ? path.join(process.resourcesPath,'call-engine.exe') : 'python';
   const args = app.isPackaged ? [] : ['-X','utf8','-B','-u',path.join(__dirname,'..','electron_service.py')];
-  child = spawn(exe,args,{windowsHide:true, stdio:['pipe','pipe','pipe'], env:{...process.env,PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8'}});
+  const worker=app.isPackaged ? path.join(process.resourcesPath,'agents-worker.mjs') : path.join(__dirname,'agents-worker.mjs');
+  child = spawn(exe,args,{windowsHide:true, stdio:['pipe','pipe','pipe'], env:{...process.env,PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8',CALL_DESK_SDK_NODE:process.execPath,CALL_DESK_SDK_WORKER:worker}});
   child.stderr.resume();
   child.stdin.on('error',()=>terminateRequests(fatal || '本机数据服务已断开。请重新打开工作台。'));
   child.on('error',()=>terminateRequests('本机数据服务无法启动，请核对程序目录。'));
@@ -84,6 +87,13 @@ function notifyWindowState() {
 }
 
 function bindIpc(){
+  handler('desk:open-demo', async () => {
+    if (app.commandLine.hasSwitch('sdk-demo') || process.env.CALL_DESK_SDK_DEMO==='1') throw new Error('当前已经是模拟工作台。');
+    const args = app.isPackaged ? ['--sdk-demo'] : [__dirname,'--sdk-demo'];
+    const demo = spawn(process.execPath,args,{stdio:'ignore',detached:true});
+    await new Promise((resolve,reject)=>{demo.once('spawn',resolve);demo.once('error',()=>reject(new Error('模拟工作台启动失败。')))});
+    demo.unref();return true;
+  });
   handler('window:get-state', windowState);
   handler('window:minimize', () => {
     window.minimize();
@@ -155,7 +165,14 @@ async function createWindow(){
 
 // Keep the same Chromium profile and single-instance namespace across the rename.
 // An explicitly supplied user-data-dir selects an isolated demo or test profile.
-if (!app.commandLine.hasSwitch('user-data-dir')) {
+if (app.commandLine.hasSwitch('sdk-demo')) {
+  const dir=fsSync.mkdtempSync(path.join(os.tmpdir(),'chengfen-demo-'));
+  fsSync.mkdirSync(path.join(dir,'profile'));
+  app.setPath('userData',path.join(dir,'profile'));
+  process.env.CALL_DESK_DATA=path.join(dir,'data');
+  process.env.CALL_DESK_SDK_DEMO='1';process.env.CALL_DESK_SEED_DEMO='1';process.env.CALL_DESK_DEMO_MODEL='fixture';
+  delete process.env.OPENAI_API_KEY;delete process.env.DASHSCOPE_API_KEY;
+} else if (!app.commandLine.hasSwitch('user-data-dir')) {
   app.setPath('userData', path.join(app.getPath('appData'), '新品电话工作台'));
 }
 app.setName(applicationTitle);

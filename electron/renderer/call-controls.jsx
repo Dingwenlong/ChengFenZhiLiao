@@ -21,9 +21,12 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
   function confirmConsent() {
     dialog({
       title: '登记本次通话同意',
-      hint: '已向客户说明 AI 参与、双方录音、云端处理用途与保存期限。',
-      fields: [{ key: 'consent', type: 'checkbox', label: '客户已明确同意本次 AI、录音及云端处理', required: true }],
-      confirm: '登记同意', submit: () => request('consent'),
+      hint: '先告知本通目的、服务提供方、处理范围和保存期限，按客户实际答复登记。',
+      fields: [
+        { key:'consent',type:'checkbox',label:'客户同意本通 AI 参与、录音及百炼语音和摘要处理',required:true },
+        { key:'sdk',type:'checkbox',label:'允许使用 OpenAI 单通自动',note:'另行确认客户同意将必要的问题文字和候选产品资料交给 OpenAI 判断需求。' },
+      ],
+      confirm: '登记同意',submit:v=>request('consent',{sdk_authorized:!!v.sdk}),
     });
   }
 
@@ -56,14 +59,18 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
     <div className="live-meta">
       <span><i className={'small-dot '+(call.recording_consent ? 'allowed' : 'pending')}/>{call.recording_consent ? '本通已获同意' : '等待登记本次同意'}</span>
       <span>{call.connected_at ? '已接通' : call.dialed_at ? '已拨出 · 待接通' : '准备拨号'}</span>
-      <span>{s.recording ? '正在录音' : '未录音'}</span><span>{s.bot ? 'AI 对话中' : 'AI 已停止'}</span>
+      <span>{s.sdk_demo_enabled?'文字演示':s.recording ? '正在录音' : '未录音'}</span><span>{s.single_auto?.active?'单通自动运行中':s.bot?'AI 对话中':'AI 已停止'}</span>
     </div>
     <div className="flow-actions">
       {!call.dialed_at && <Btn icon={PhoneCall} onClick={() => markCall(false)}>确认已拨出</Btn>}
       {!call.connected_at && <Btn icon={Phone} kind="primary" onClick={() => markCall(true)}>确认已接通</Btn>}
       {call.recording_consent ? <>
-        <Btn icon={Mic} disabled={!s.recording && Boolean(call.recording)} onClick={() => act(() => request(s.recording ? 'record_stop' : 'record_start'))}>{s.recording ? '停止录音' : '开始录音'}</Btn>
-        <Btn icon={AudioLines} kind="primary" onClick={() => act(() => request(s.bot ? 'bot_stop' : 'bot_start'))}>{s.bot ? '停止 AI' : '开启 AI 对话'}</Btn>
+        {!s.sdk_demo_enabled&&<Btn icon={Mic} disabled={!s.recording && Boolean(call.recording)} onClick={() => act(() => request(s.recording ? 'record_stop' : 'record_start'))}>{s.recording ? '停止录音' : '开始录音'}</Btn>}
+        {s.single_auto?.active||s.bot?<Btn icon={Phone} kind="primary" onClick={()=>act(()=>request('handoff'),'AI 已停止，请坐席在当前通话中接手。')}>人工接手</Btn>:<>
+          <Btn icon={AudioLines} kind="primary" disabled={!call.connected_at||!call.sdk_authorized} onClick={()=>act(()=>request('bot_start',{mode:'sdk'}),'单通自动已启动。')}>开启单通自动</Btn>
+          {!call.sdk_authorized&&<Btn kind="quiet" onClick={confirmConsent}>补充 OpenAI 授权</Btn>}
+          {!s.sdk_demo_enabled&&<Btn kind="quiet" onClick={()=>act(()=>request('bot_start'))}>使用本地规则对话</Btn>}
+        </>}
         <Btn kind="quiet" onClick={() => act(() => request('revoke'), '已撤回本次同意并停止采集。')}>客户撤回同意</Btn>
       </> : <Btn icon={ShieldCheck} disabled={!call.connected_at} kind="primary" onClick={confirmConsent}>登记本次同意</Btn>}
       <Btn icon={PhoneOff} onClick={finish}>登记通话结果</Btn>

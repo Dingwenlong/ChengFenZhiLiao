@@ -4,6 +4,7 @@ const path=require('node:path');
 const os=require('node:os');
 const {createPackage}=require('@electron/asar');
 const {rcedit}=require('rcedit');
+const esbuild=require('esbuild');
 const meta=require('./package.json');
 
 async function archiveUi(staging,destination){
@@ -13,8 +14,36 @@ async function archiveUi(staging,destination){
   await createPackage(staging,destination);
 }
 
+async function bundleWorker(resources){
+  const output = path.join(resources,'agents-worker.mjs');
+  const result = await esbuild.build({
+    absWorkingDir:__dirname, entryPoints:['agents-worker.mjs'], outfile:output,
+    platform:'node',format:'esm',bundle:true,target:'node22',metafile:true,
+    banner:{js:"import {createRequire as __nodeRequire} from 'node:module'; const require=__nodeRequire(import.meta.url);"},
+    legalComments:'eof',
+  });
+  const packages = new Set();
+  for(const file of Object.keys(result.metafile.inputs)){
+    const match=file.match(/(?:^|\/)node_modules\/((?:@[^/]+\/)?[^/]+)/);
+    if(match)packages.add(match[1]);
+  }
+  const notices=[];
+  for(const dep of [...packages].sort()){
+    const directory=path.join(__dirname,'node_modules',dep);
+    let included=false;
+    for(const name of await fs.readdir(directory)){
+      if(/^(licen[sc]e|notice|copying)(\.|$)/i.test(name)){
+        notices.push(`${dep} / ${name}\n${await fs.readFile(path.join(directory,name),'utf8')}`);included=true;
+      }
+    }
+    if(!included){const info=JSON.parse(await fs.readFile(path.join(directory,'package.json'),'utf8'));notices.push(`${dep}: ${JSON.stringify(info.license||'see package')}`);}
+  }
+  await fs.writeFile(path.join(resources,'agents-licenses.txt'),notices.join('\n\n'));
+}
+
 async function build(){
   if(process.platform!=='win32')throw Error('请在 Windows 上打包桌面版。');
+  if(process.argv[2]==='--worker-only') { const dir=path.resolve(process.argv[3]);await fs.mkdir(dir,{recursive:true});await bundleWorker(dir);return; }
   if(process.argv[2]==='--refresh-ui') {
     const destination=path.resolve(__dirname,'..','发布版',meta.productName,'resources','app.asar');
     await fs.access(destination);
@@ -43,6 +72,7 @@ async function build(){
     await fs.cp(path.dirname(require('electron')),directory,{recursive:true,filter:source=>path.basename(source)!=='default_app.asar'});
     await archiveUi(staging,path.join(directory,'resources','app.asar'));
     await fs.copyFile(engine,path.join(directory,'resources','call-engine.exe'));
+    await bundleWorker(path.join(directory,'resources'));
     for (const file of ['使用说明.md','产品问答模板.csv','客户导入模板.csv','客户初配资料模板.csv']) {
       await fs.copyFile(path.join(__dirname,'..',file),path.join(directory,file));
     }

@@ -25,4 +25,5 @@ contextBridge.exposeInMainWorld('desk', {
   saveTemplate: kind => ipcRenderer.invoke('desk:save-template', kind),
   playRecording: callId => ipcRenderer.invoke('desk:play', callId),
   copyActiveNumber: () => ipcRenderer.invoke('desk:copy-active'),
+  openDemo: () => ipcRenderer.invoke('desk:open-demo'),
 });

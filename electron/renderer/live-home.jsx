@@ -7,6 +7,7 @@ import thinkingImage from './assets/assistant/thinking.webp';
 import speakingImage from './assets/assistant/speaking.webp';
 import handoffImage from './assets/assistant/handoff.webp';
 import './live-home.css';
+import SdkDialogue from './sdk-dialogue';
 
 const poses = {
   idle:      {label:'待机', image:idleImage, icon:Circle, motion:'breathe'},
@@ -74,7 +75,7 @@ function EventLog({logs,goArchive}){
   </section>;
 }
 
-export default function LiveHome({s,goDesk,goArchive,controls}){
+export default function LiveHome({s,goDesk,goArchive,controls,refresh}){
   return <main className="live-home"><section className="live-left"><header className="live-heading"><div><h1>通话现场</h1><p>{dateLabel(s.date)}</p></div><button type="button" className="live-prepare" onClick={goDesk}>通话准备 <ArrowUpRight size={17}/></button></header>
-    <Metrics stats={s.stats}/><EventLog logs={s.logs||[]} goArchive={goArchive}/></section><ActivityFigure runtime={s.runtime} controls={controls}/></main>;
+    <Metrics stats={s.stats}/><SdkDialogue s={s} refresh={refresh}/><EventLog logs={s.logs||[]} goArchive={goArchive}/></section><ActivityFigure runtime={s.runtime} controls={controls}/></main>;
 }

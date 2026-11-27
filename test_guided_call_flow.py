@@ -135,6 +135,39 @@ class GuidedCallFlow(unittest.TestCase):
         self.assertFalse(any(r['kind'] == 'approved_reply' for r in cleaned['logs']))
         self.assertEqual(cleaned['stats'], final['stats'])
 
+    def test_single_call_sdk_voice_reply_reaches_output_before_manual_handoff(self):
+        from sdk_client import AgentWorker
+
+        self.service.call('mark_connected', {})
+        self.service.call('consent', {'sdk_authorized': True})
+        turns = iter(('多少钱？', '我要找人工。'))
+        def local_model_for_test(mode, _credential):
+            self.assertEqual(mode, 'live')
+            return AgentWorker('fixture')
+
+        with patch('electron_service.AgentWorker', side_effect=local_model_for_test), \
+             patch('guided_voice._sound', return_value=self.audio), \
+             patch('guided_voice._recognize', side_effect=lambda *_: next(turns)), \
+             patch('guided_voice.synthesize', side_effect=self.speak):
+            self.service.call('bot_start', {'mode': 'sdk'})
+            worker = self.service.bot.thread
+            self.assertTrue(self.listening.wait(10)); self.listening.clear()
+            self.audio.remote_utterance()
+            self.assertTrue(self.listening.wait(15))
+            receipt = self.service.call('call_detail', {'call_id': self.call_id})['sdk_turns'][-1]
+            self.assertEqual((receipt['reply'], receipt['tool'], receipt['model_calls']),
+                             (self.price, 'select_faq', 1))
+            self.assertEqual(self.texts[-1], self.price)
+            self.assertEqual(bytes(self.audio.playbacks[-1]), self.pcm[-1])
+            self.audio.remote_utterance(); worker.join(6)
+            self.assertFalse(worker.is_alive()); self.assertTrue(self.audio.released.is_set())
+            state = self.service.call('snapshot', {})
+            self.assertEqual(state['runtime']['phase'], 'handoff')
+            self.assertEqual(state['active']['id'], self.call_id)
+            self.assertEqual(state['stats']['converted'], 0)
+            self.service.call('finish', {'outcome': 'connected', 'converted': True})
+            self.assertEqual(self.service.call('activity', {})['stats']['converted'], 1)
+
     def test_hang_up_releases_streams_during_unanswered_asr_request(self):
         self.connected();uploading=threading.Event();release=threading.Event()
         def slow_asr(*_):

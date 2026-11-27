@@ -7,14 +7,15 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("成分知了")]
 [assembly: AssemblyDescription("打开同目录下的 Electron 工作台")]
 [assembly: AssemblyProduct("成分知了")]
-[assembly: AssemblyVersion("2.1.0.0")]
+[assembly: AssemblyVersion("2.2.0.0")]
 
 internal static class Launcher
 {
     [STAThread]
     private static void Main()
     {
-        string directory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "发布版", "成分知了");
+        string version = typeof(Launcher).Assembly.GetName().Version.ToString(3);
+        string directory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "发布版", version, "成分知了");
         string application = Path.Combine(directory, "成分知了.exe");
         if (!File.Exists(application))
         {

@@ -17,7 +17,9 @@ from catalog import Catalog, _now
 from customer_needs import CustomerNeeds
 from guided_voice import GuidedAgent
 from media import Recorder, devices
-from product_dialogue import ProductDialogue
+from product_dialogue import ProductDialogue, SdkDialogue
+from sdk_client import AgentWorker
+from sdk_sessions import SdkReceipts, demo_mode, seed_demo
 from store import Store
 
 PHASE_LABELS = {
@@ -80,7 +82,10 @@ def positive(value):
 class Service:
     def __init__(self, folder, notify=lambda *args: None):
         self.folder = Path(folder).resolve()
+        fresh = not (self.folder/'calls.sqlite3').exists()
+        self.demo_model = demo_mode(self.folder)
         self.db = Store(self.folder)
+        self.sdk_receipts = SdkReceipts(self.db)
         self.catalog = Catalog(self.folder)
         self.profiles = CustomerNeeds(self.folder)
         self.record_dir = self.folder / 'recordings'
@@ -88,10 +93,14 @@ class Service:
         self.recovered = self.db.recover_interrupted()
         self.notify = notify
         self.config = dict(key=os.getenv('DASHSCOPE_API_KEY', ''), workspace_id=os.getenv('DASHSCOPE_WORKSPACE_ID', ''),
-                           caller_device='', agent_device='', input_id=None, output_id=None, auto_analyze=False)
+                           caller_device='', agent_device='', input_id=None, output_id=None, auto_analyze=False,
+                           openai_key=os.getenv('OPENAI_API_KEY',''))
         self.active = self.serial = self.rec = self.bot = None
         self.voice_phase = None
         self.voice_token = None
+        self.sdk_worker = self.sdk_dialogue = None
+        self.sdk_mode = 'off'
+        self.demo_pending = False
         self.previews = {}
         self.disposition = None
         self.lock = threading.RLock()
@@ -102,6 +111,7 @@ class Service:
         self.db.log('system','工作台已启动。')
         if self.recovered:
             self.db.log('system',f'已将上次未结束的 {self.recovered} 通联系标记为中断。')
+        if fresh and self.demo_model and os.getenv('CALL_DESK_SEED_DEMO')=='1': seed_demo(self)
 
     def call(self, op, args):
         if not isinstance(op, str) or not op.isidentifier() or not isinstance(args, dict):
@@ -109,6 +119,7 @@ class Service:
         handler = getattr(self, 'op_' + op, None)
         if handler is None:
             raise ValueError('不支持的操作。')
+        if op=='sdk_demo_turn':return handler(**args)
         with self.lock:
             if self.closed:
                 raise ValueError('工作台已关闭。')
@@ -117,10 +128,13 @@ class Service:
     def _current(self):
         if self.active is None:
             raise ValueError('请先开始一通联系。')
-        return self.db.get_call(self.active)
+        call=self.db.get_call(self.active)
+        call['sdk_authorized']=bool(call.get('sdk_consent_at'))
+        return call
 
     def _private_settings(self):
-        return {**{k: v for k, v in self.config.items() if k != 'key'}, 'has_key': bool(self.config['key'])}
+        return {**{k:v for k,v in self.config.items() if k not in ('key','openai_key')},
+                'has_key':bool(self.config['key']),'has_openai_key':bool(self.config['openai_key'])}
 
     def _wav(self, raw, *, must_exist=True):
         if not raw:
@@ -157,6 +171,8 @@ class Service:
         for product in products:
             product['needs'] = json.loads(product.pop('needs_json'))
         return {**activity,
+                'sdk_demo_enabled':bool(self.demo_model),'sdk_demo_model':self.demo_model,
+                'single_auto':{'mode':self.sdk_mode, 'active':bool(self.sdk_worker and self.voice_phase!='handoff')},
                 'contacts': self.db.contacts(), 'queue': self.db.queue(),
                 'calls': calls, 'products': products, 'catalog': self.catalog.counts(),
                 'active': self._current() if self.active else None, 'recording': bool(self.rec),
@@ -221,6 +237,7 @@ class Service:
         return added
 
     def op_start_call(self, queue_id, mode='manual'):
+        if self.demo_model and mode!='manual': raise ValueError('模拟工作台仅接受本地手动模拟，已禁止真实拨号。')
         if mode not in ('manual','tel','adb'): raise ValueError('请选择拨号方式。')
         self.active = self.db.start_call(positive(queue_id))
         self.serial = self.disposition = self.voice_phase = None
@@ -245,9 +262,12 @@ class Service:
         self.db.mark_call(self._current()['id'],connected=True)
         return True
 
-    def op_consent(self):
+    def op_consent(self,sdk_authorized=False):
         call=self._current()
-        self.db.set_recording_consent(call['id'])
+        if type(sdk_authorized) is not bool:raise ValueError('请明确确认本次授权。')
+        self.db.set_recording_consent(call['id'],sdk_authorized=sdk_authorized)
+        if sdk_authorized and not call['sdk_authorized']:
+            self.db.log('permission','坐席已登记本通必要问句与目录信息的 SDK 模型处理授权。',call['id'],call['contact_id'])
         if not call['recording_consent']:
             self.db.log('permission','坐席已登记本通 AI、录音及云处理同意。',call['id'],call['contact_id'])
         return True
@@ -264,6 +284,7 @@ class Service:
         return True
 
     def op_record_start(self):
+        if self.demo_model: raise ValueError('演示库使用模拟文本，录音保持关闭。')
         call=self._current()
         if not self.db.can_stream(call['id'],call['contact_id']): raise ValueError('请先核对营销许可并登记本次录音及云处理同意。')
         if self.rec or call['recording']: raise ValueError('本通正在录音或已保存录音。')
@@ -280,13 +301,31 @@ class Service:
         self.db.log('recording','录音已结束并保存。',self.active,self._current()['contact_id'])
         return str(path)
 
-    def op_bot_start(self):
+    def op_bot_start(self,mode='rules'):
         call=self._current(); cid=call['contact_id']; ident=call['id']
+        if mode not in ('rules','sdk'):raise ValueError('请选择有效的通话模式。')
+        if self.demo_model and mode!='sdk':raise ValueError('模拟窗口请使用 SDK 单通自动。')
+        if mode=='sdk' and (not call['connected_at'] or not call['sdk_authorized']):
+            raise ValueError('请先确认本次已经接通，并登记本通 SDK 云处理授权。')
         if not self.db.can_stream(ident,cid): raise ValueError('请先核对营销许可并登记本次 AI 与云处理同意。')
-        if self.bot and self.bot.running: raise ValueError('当前 AI 已启动。')
+        if (self.bot and self.bot.running) or self.sdk_worker: raise ValueError('当前 AI 已启动。')
         if not self.catalog.options(cid): raise ValueError('没有已生效、适用于本客户的产品答复，请核实资料。')
         dialogue=ProductDialogue(self.db,self.catalog,self.profiles,cid,ident)
         token=object()
+        if mode=='sdk':
+            self.sdk_worker=AgentWorker(self.demo_model or 'live',self.config['openai_key'])
+            dialogue=SdkDialogue(self.db,self.catalog,self.profiles,cid,ident,self.sdk_worker)
+            self.sdk_dialogue=dialogue
+            self.sdk_mode='sdk' if not self.demo_model else ('live-demo' if self.demo_model=='live' else 'fixture')
+            if self.demo_model:
+                self.voice_token=token
+                try:
+                    plan=dialogue.initial()
+                    if not dialogue.still_current(plan) or not self.sdk_receipts.add(ident,self.sdk_mode,plan):raise ValueError('资料或授权已失效。')
+                except Exception:
+                    self.op_bot_stop();raise
+                self.voice_phase='listening';self.db.log('voice','SDK 单通文本演示已开启，已准备审核开场。',ident,cid)
+                return {'mode':self.sdk_mode,'phase':self.voice_phase,'plan':plan}
         def phase_change(key):
             with self.lock:
                 if self.active!=ident or self.voice_token is not token: return
@@ -297,6 +336,7 @@ class Service:
         def handoff(reason):
             with self.lock:
                 if self.active!=ident or self.voice_token is not token: return
+                self._end_sdk()
                 self.voice_phase='handoff'
                 self.db.log('handoff','AI 会话已停止，请人工接手。',ident,cid)
                 self.notify('handoff',reason)
@@ -316,14 +356,18 @@ class Service:
         def status(message):
             with self.lock:
                 if self.active==ident and self.voice_token is token:self.notify('status',message)
+        def authorize(plan):
+            if not dialogue.authorize(plan):return False
+            return mode!='sdk' or self.sdk_receipts.add(ident,'sdk',plan)
         bot=GuidedAgent(self.config['input_id'],self.config['output_id'],status,key=self.config['key'],
                         workspace_id=self.config['workspace_id'],get_initial=dialogue.initial,get_reply=reply,
-                        can_process=dialogue.can_process,authorize=dialogue.authorize,still_current=dialogue.still_current,
+                        can_process=dialogue.can_process,authorize=authorize,still_current=dialogue.still_current,
                         on_decline=declined,on_handoff=handoff,on_phase=phase_change)
         self.voice_token=token
         try: bot.start()
         except Exception:
             self.voice_token=None
+            self._end_sdk()
             self.db.log('error','AI 会话未能启动，请核对设备与配置。',ident,cid)
             raise
         self.bot=bot
@@ -331,8 +375,51 @@ class Service:
         self.db.log('voice','AI 会话已启动，正在准备开场。',ident,cid)
         return True
 
+    def _end_sdk(self):
+        worker,self.sdk_worker=self.sdk_worker,None
+        self.sdk_mode='off';self.sdk_dialogue=None
+        if worker:worker.stop()
+
+    def op_handoff(self):
+        call=self._current()
+        self.op_bot_stop();self.voice_phase='handoff'
+        self.db.log('handoff','已转给本机坐席，原客户通话保持进行中，请人工接管音频。',call['id'],call['contact_id'])
+        self.notify('handoff','请接管原通话。独立电话会商需另一路服务。')
+        return True
+
+    def op_sdk_demo_turn(self,text):
+        with self.lock:
+            if not self.demo_model or not self.sdk_dialogue or self.demo_pending:raise ValueError('请在模拟工作台先开启单通自动，并等待上一轮完成。')
+            if not isinstance(text,str) or not text.strip() or len(text)>500:raise ValueError('请填写简短的虚构客户问题。')
+            dialogue=self.sdk_dialogue; ident=self._current()['id'];mode=self.sdk_mode
+            self.demo_pending=True;self.voice_phase='thinking';self.notify('activity','正在运行 SDK 模型工具。')
+        try:
+            plan=dialogue.reply(text)
+            with self.lock:
+                if dialogue is not self.sdk_dialogue or not dialogue.can_process():raise ValueError('单通自动已停止。')
+                if plan.get('withdraw'):
+                    self.op_revoke();self.voice_phase='handoff'
+                elif not dialogue.still_current(plan):
+                    raise ValueError('目录或授权已变更，请重新核实。')
+                else:
+                    if not self.sdk_receipts.add(ident,mode,plan):raise ValueError('本通授权已结束。')
+                    self.db.log('voice','已记录本轮 SDK 文本演示结果。',ident,dialogue.contact_id)
+                    if plan.get('declined'):
+                        self.db.set_permission(dialogue.contact_id,'blocked','模拟客户拒绝后续营销');self.disposition='declined'
+                    if plan.get('end'):self.op_handoff()
+                    else:self.voice_phase='listening'
+                self.notify('changed','本轮文本演示已结束。')
+                return {'mode':mode,'phase':self.voice_phase,'plan':plan}
+        except Exception:
+            with self.lock:
+                if self.sdk_dialogue is dialogue:self.op_handoff()
+            raise
+        finally:
+            with self.lock:self.demo_pending=False
+
     def op_bot_stop(self):
         self.voice_token=self.voice_phase=None
+        self._end_sdk()
         if self.bot:
             self.bot.stop();self.bot=None
             self.db.log('voice','已停止本通 AI。',self.active)
@@ -352,7 +439,7 @@ class Service:
         return True
 
     def op_call_detail(self,call_id):
-        ident=positive(call_id);return {'call':self.db.get_call(ident),'audit':self.catalog.history(ident)}
+        ident=positive(call_id);return {'call':self.db.get_call(ident),'audit':self.catalog.history(ident),'sdk_turns':self.sdk_receipts.for_call(ident)}
 
     def op_product_detail(self, product_id, version):
         if not isinstance(product_id,str) or not product_id.strip():
@@ -468,11 +555,23 @@ def main():
     try:
         with exclusive_data(folder):
             svc=Service(folder,event)
+            turn_slot=threading.BoundedSemaphore(1)
+            def run_turn(req):
+                try:
+                    result=svc.call('sdk_demo_turn',req.get('args',{}))
+                    send({'id':req['id'],'ok':True,'result':result})
+                except Exception as exc:
+                    send({'id':req.get('id'),'ok':False,'error':safe_error(exc)})
+                finally: turn_slot.release()
             try:
                 for line in sys.stdin:
                     ident=None
                     try:
                         request=json.loads(line);ident=request.get('id')
+                        if request.get('op')=='sdk_demo_turn' and svc.demo_model:
+                            if not turn_slot.acquire(blocking=False):raise ValueError('请等待上一轮文本处理。')
+                            threading.Thread(target=run_turn,args=(request,),daemon=True).start()
+                            continue
                         result=svc.call(request.get('op'),request.get('args',{}))
                         send({'id':ident,'ok':True,'result':result})
                     except Exception as exc:send({'id':ident,'ok':False,'error':safe_error(exc)})

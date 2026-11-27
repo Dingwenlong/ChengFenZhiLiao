@@ -101,6 +101,10 @@ class Store:
                     WHERE outcome='connected' OR recording_consent_at IS NOT NULL""")
             if "converted" not in columns:
                 db.execute("ALTER TABLE calls ADD COLUMN converted INTEGER NOT NULL DEFAULT 0 CHECK(converted IN (0,1))")
+            if 'sdk_consent_at' not in columns:
+                db.execute('ALTER TABLE calls ADD COLUMN sdk_consent_at TEXT')
+            if 'seat_confirmed_connection_at' not in columns:
+                db.execute('ALTER TABLE calls ADD COLUMN seat_confirmed_connection_at TEXT')
             db.execute("CREATE INDEX IF NOT EXISTS calls_dialed_at ON calls(dialed_at)")
 
     @contextmanager
@@ -281,6 +285,8 @@ class Store:
             call=db.execute("SELECT * FROM calls WHERE id=? AND outcome='active'",(call_id,)).fetchone()
             if not call: raise ValueError("当前通话已经结束。")
             self._mark(db,call,connected)
+            if connected:
+                db.execute('UPDATE calls SET seat_confirmed_connection_at=COALESCE(seat_confirmed_connection_at,?) WHERE id=?',(_now(),call_id))
 
     @staticmethod
     def check_result(call, outcome, converted=False, connected=None):
@@ -346,15 +352,19 @@ class Store:
                 WHERE a.id=? AND c.id=? AND a.outcome='active' AND a.recording_consent=1
                 AND c.permission='allowed' AND c.evidence<>'' ''',(call_id,contact_id)).fetchone() is not None
 
-    def set_recording_consent(self, call_id):
+    def set_recording_consent(self, call_id, *, sdk_authorized=False):
         with self._db(write=True) as db:
             call=db.execute("SELECT * FROM calls WHERE id=? AND outcome='active'",(call_id,)).fetchone()
             if not call: raise ValueError("只能为进行中的通话登记录音同意。")
+            if sdk_authorized and not call['seat_confirmed_connection_at']:
+                raise ValueError('请先在手机核对并确认接通，再登记本通单通自动授权。')
             self._mark(db,call,True)
             changed = db.execute("UPDATE calls SET recording_consent=1,recording_consent_at=COALESCE(recording_consent_at,?) "
                                  "WHERE id=? AND outcome='active'", (_now(),call_id)).rowcount
             if not changed:
                 raise ValueError("只能为进行中的通话登记录音同意。")
+            if sdk_authorized:
+                db.execute('UPDATE calls SET sdk_consent_at=COALESCE(sdk_consent_at,?) WHERE id=?',(_now(),call_id))
 
     def attach_recording(self, call_id, path):
         path = Path(path).resolve(strict=True)
@@ -367,7 +377,7 @@ class Store:
 
     def revoke_recording_consent(self, call_id):
         with self._db(write=True) as db:
-            changed = db.execute("UPDATE calls SET recording_consent=0,recording='',transcript='',analysis='{}',analysis_updated_at=NULL WHERE id=? AND outcome='active'", (call_id,)).rowcount
+            changed = db.execute("UPDATE calls SET recording_consent=0,sdk_consent_at=NULL,recording='',transcript='',analysis='{}',analysis_updated_at=NULL WHERE id=? AND outcome='active'", (call_id,)).rowcount
             if not changed:
                 raise ValueError('请选择正在处理的通话。')
             db.execute('DELETE FROM call_facts WHERE call_id=?', (call_id,))
