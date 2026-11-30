@@ -9,7 +9,7 @@ const { fileURLToPath } = require('node:url');
 
 const applicationTitle = '成分知了';
 const entry = path.join(__dirname, 'ui-dist', 'index.html');
-const exposed = new Set(['review_notice','publish_notice','notice_commit','schedule_notice','preview_notice','snapshot','activity','product_detail','search_contacts','preview','profile','permission','make_queue','start_call','mark_dialed','mark_connected','consent','revoke','record_start','record_stop','bot_start','bot_stop','sdk_demo_turn','handoff','finish','call_detail','delete_media','devices','settings','process']);
+const exposed = new Set(['select_voice','voice_sample','prepare_notice_audio','notice_audio_event','review_notice','publish_notice','notice_commit','schedule_notice','preview_notice','snapshot','activity','product_detail','search_contacts','preview','profile','permission','make_queue','start_call','mark_dialed','mark_connected','consent','revoke','record_start','record_stop','bot_start','bot_stop','sdk_demo_turn','handoff','finish','call_detail','delete_media','devices','settings','process']);
 const templates = new Map([
   ['notices',['通知话术模板','通知编号,版本,名称,通知正文,问题,审核答复,来源,有效起始,有效截止,状态']],
   ['notice_cases',['通知名单模板','手机号,排期,业务事项号']],
@@ -178,6 +178,7 @@ if (app.commandLine.hasSwitch('sdk-demo')) {
   process.env.CALL_DESK_DATA=path.join(dir,'data');
   process.env.CALL_DESK_SDK_DEMO='1';process.env.CALL_DESK_SEED_DEMO='1';process.env.CALL_DESK_DEMO_MODEL='fixture';
   delete process.env.OPENAI_API_KEY;delete process.env.DASHSCOPE_API_KEY;
+  delete process.env.FISH_API_KEY;delete process.env.FISH_AUDIO_API_KEY;
 } else if (!app.commandLine.hasSwitch('user-data-dir')) {
   app.setPath('userData', path.join(app.getPath('appData'), '新品电话工作台'));
 }

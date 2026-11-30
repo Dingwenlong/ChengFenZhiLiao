@@ -1,0 +1,10 @@
+Offline Mandarin speech in ChengFenZhiLiao
+
+Icefall VITS AISHELL-3 model, converted and distributed by the k2-fsa project.
+Model card and Apache-2.0 license declaration:
+https://huggingface.co/csukuangfj/icefall-tts-aishell3-vits-low-2024-04-06
+Training corpus: AISHELL-3, Beijing Shell Shell Technology Co., Ltd., Apache-2.0.
+https://www.openslr.org/93/
+sherpa-onnx runtime, k2-fsa contributors, Apache-2.0.
+https://github.com/k2-fsa/sherpa-onnx
+The profiles select different original speaker embeddings from the same model.

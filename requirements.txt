@@ -1,2 +1,4 @@
 openpyxl==3.1.5
 sounddevice==0.5.6
+sherpa-onnx==2.0.3
+numpy==2.2.6

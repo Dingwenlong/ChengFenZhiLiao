@@ -126,9 +126,9 @@ class NoticesTest(unittest.TestCase):
         heard=threading.Event(); self.s.notify=lambda typ,msg: heard.set() if typ=='activity' and self.s.voice_phase=='listening' else None
         self.s.op_settings(key='offline-test',input_id=1,output_id=2)
         device=SyntheticDevice(); spoken=[]
-        def speak(text,rate):
+        def speak(text,rate,*voice):
             spoken.append(text); return bytes(8192)
-        with patch.object(self.s,'demo_model',None),patch('guided_voice._sound',return_value=device),patch('guided_voice.synthesize',side_effect=speak),patch('guided_voice._recognize',return_value='好的，我知道了。'):
+        with patch.object(self.s,'demo_model',None),patch('guided_voice._sound',return_value=device),patch('voices.synthesize',side_effect=speak),patch('guided_voice._recognize',return_value='好的，我知道了。'):
             self.s.op_bot_start('notice');voice=self.s.bot
             try:
                 self.assertTrue(heard.wait(5));heard.clear()
@@ -152,6 +152,31 @@ class NoticesTest(unittest.TestCase):
         file=self.base/'通知.xlsx';book.save(file);book.close()
         prepared=self.s.op_notice_file('definitions',file);self.s.op_notice_commit(prepared['token'])
         self.assertFalse(self.s.op_notice_file('recipients',self.sheet([['13800000001',self.day,'X','一','二']]),'APPT')['valid'])
+
+    def test_local_audition_is_bound_to_approved_recipient_and_not_phone_playout(self):
+        first,second=self.schedule_two()
+        with self.assertRaises(ValueError):self.s.op_prepare_notice_audio(1)
+        call=self.begin(first);self.s.op_bot_start('notice')
+        pcm=bytes(32000)
+        with patch('voices.synthesize',return_value=pcm) as voice:
+            token=self.s.op_prepare_notice_audio(call)['token']
+            voice.assert_called_once_with('您于09:30在东区有预约。',16000,'qinghe','local')
+            self.s.op_notice_audio_event(call,token,'start')
+            with self.assertRaises(ValueError):self.s.op_notice_audio_event(call,token,'finish')
+            self.s.op_notice_audio_event(call,token,'cancel')
+            self.assertIsNone(self.s.op_call_detail(call)['notice']['auditioned_at'])
+            token=self.s.op_prepare_notice_audio(call)['token']
+            with patch('electron_service.time.monotonic',side_effect=[1,2.1]):
+                self.s.op_notice_audio_event(call,token,'start')
+                self.s.op_notice_audio_event(call,token,'finish')
+            receipt=self.s.op_call_detail(call)['notice']
+            self.assertTrue(receipt['auditioned_at']);self.assertIsNone(receipt['played_at']);self.assertIsNone(receipt['confirmed_at'])
+            self.s.op_finish('connected')
+            next_call=self.begin(second);self.s.op_bot_start('notice')
+            self.assertFalse(self.s.op_notice_audio_event(next_call,token,'check'))
+            next_token=self.s.op_prepare_notice_audio(next_call)['token']
+            self.s.op_revoke()
+            self.assertFalse(self.s.op_notice_audio_event(next_call,next_token,'check'))
 
     def test_distinct_people_cap_and_item_scope(self):
         self.schedule_two()

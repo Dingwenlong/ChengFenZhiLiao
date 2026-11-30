@@ -1,24 +1,19 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {Check, ChevronDown, Circle, FileText, Hand, Headphones, Inbox, MessageCircle, Phone, PhoneOutgoing, Volume2, X} from 'lucide-react';
-import idleImage from './assets/assistant/idle.webp';
-import dialingImage from './assets/assistant/dialing.webp';
-import listeningImage from './assets/assistant/listening.webp';
-import thinkingImage from './assets/assistant/thinking.webp';
-import speakingImage from './assets/assistant/speaking.webp';
-import handoffImage from './assets/assistant/handoff.webp';
+import VoicePicker,{portrait} from './voice-picker';
 import './live-home.css';
 import SdkDialogue from './sdk-dialogue';
 
 const poses = {
-  idle:      {label:'待机', image:idleImage, icon:Circle, motion:'breathe'},
-  preparing: {label:'拨前准备', image:thinkingImage, icon:FileText, motion:'consider'},
-  dialing:   {label:'拨号中', image:dialingImage, icon:PhoneOutgoing, motion:'dial'},
-  connected: {label:'已接通', image:idleImage, icon:Phone, motion:'greet'},
-  listening: {label:'正在聆听', image:listeningImage, icon:Headphones, motion:'listen'},
-  thinking:  {label:'正在核对答复', image:thinkingImage, icon:MessageCircle, motion:'consider'},
-  speaking:  {label:'正在回答', image:speakingImage, icon:Volume2, motion:'speak'},
-  handoff:   {label:'等待人工接手', image:handoffImage, icon:Hand, motion:'pass'},
-  processing:{label:'正在整理通话', image:thinkingImage, icon:FileText, motion:'consider'},
+  idle:      {label:'待机', image:'idle', icon:Circle, motion:'breathe'},
+  preparing: {label:'拨前准备', image:'thinking', icon:FileText, motion:'consider'},
+  dialing:   {label:'拨号中', image:'dialing', icon:PhoneOutgoing, motion:'dial'},
+  connected: {label:'已接通', image:'idle', icon:Phone, motion:'greet'},
+  listening: {label:'正在聆听', image:'listening', icon:Headphones, motion:'listen'},
+  thinking:  {label:'正在核对答复', image:'thinking', icon:MessageCircle, motion:'consider'},
+  speaking:  {label:'正在回答', image:'speaking', icon:Volume2, motion:'speak'},
+  handoff:   {label:'等待人工接手', image:'handoff', icon:Hand, motion:'pass'},
+  processing:{label:'正在整理通话', image:'thinking', icon:FileText, motion:'consider'},
 };
 const previewPhases=['idle','dialing','listening','thinking','speaking','handoff'];
 const statFields=[
@@ -27,7 +22,9 @@ const statFields=[
 ];
 const clockLabel = d=> {const t=new Date(d);return Number.isNaN(t.getTime())?'':t.toLocaleTimeString('zh-CN',{hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit'})};
 
-function ActivityFigure({runtime,controls}) {
+function ActivityFigure({s,controls,refresh}) {
+  const runtime=s.runtime, selected=s.active?.voice_id||s.voice_id;
+  const voice=s.voices.find(v=>v.id===selected);
   const phase=poses[runtime?.phase]?runtime.phase:'idle';
   const [menu,setMenu]=useState(false),[preview,setPreview]=useState(null);
   const menuRef=useRef(null), trigger=useRef(null);
@@ -43,15 +40,15 @@ function ActivityFigure({runtime,controls}) {
   const pose=poses[preview||phase];const Icon=pose.icon;
   const actual=runtime?.label||poses[phase].label;
   return <aside className="human-panel" aria-label="数字人状态" data-phase={phase} data-pose={preview||phase}>
-    <div className="human-head"><div><Headphones size={17}/><span>数字人</span></div>
+    <div className="human-head"><VoicePicker roster={s.voices} selected={selected} provider={s.settings.voice_provider} locked={Boolean(s.active)} refresh={refresh}/>
       {phase==='idle'&&<div className="pose-control" ref={menuRef}>
         <button ref={trigger} type="button" className="pose-trigger" aria-haspopup="true" aria-expanded={menu} onClick={()=>setMenu(!menu)}>动作预览 <ChevronDown size={13}/></button>
         {menu&&<div className="pose-options" role="group" aria-label="预览数字人动作">{previewPhases.map(k=><button key={k} type="button" onClick={()=>{setPreview(k);setMenu(false);trigger.current?.focus()}}>{poses[k].label}{(preview||phase)===k&&<Check size={14}/>}</button>)}</div>}
       </div>}
     </div>
-    <div className="portrait-stage"><div key={pose.image} className="portrait-in"><img className={'character pose-'+pose.motion} src={pose.image} alt={'数字人 · '+pose.label} draggable="false"/></div></div>
+    <div className="portrait-stage"><div key={selected+pose.image} className="portrait-in"><img className={'character pose-'+pose.motion} src={portrait(selected,pose.image)} alt={voice.name+' · '+pose.label} draggable="false"/></div></div>
     <div className="human-caption"><div className={'state-seal state-'+(preview||phase)}><Icon size={23} strokeWidth={1.5}/></div>
-      <div aria-live="polite"><span>{preview?'动作预览':'实时状态'}</span><strong>{preview?pose.label:actual}</strong></div>
+      <div aria-live="polite"><span>{voice.tone} · {preview?'动作预览':'实时状态'}</span><strong>{preview?pose.label:actual}</strong></div>
       {preview?<button type="button" className="return-live" onClick={()=>setPreview(null)} title="结束预览，显示真实状态" aria-label="返回实时状态"><X size={17}/></button>:<div className={'signal signal-'+phase} aria-hidden="true">{Array.from({length:9},(_,i)=><i key={i} style={{'--n':i,'--h':`${[6,10,18,12,24,16,9,13,6][i]}px`}}/>)}</div>}
     </div>
     {controls && <div className="human-controls">{controls}</div>}
@@ -81,7 +78,7 @@ export default function LiveHome({s,controls,refresh}){
         <SdkDialogue s={s} refresh={refresh}/>
         <EventLog logs={s.logs || []}/>
       </section>
-      <ActivityFigure runtime={s.runtime} controls={controls}/>
+      <ActivityFigure s={s} controls={controls} refresh={refresh}/>
     </main>
   );
 }

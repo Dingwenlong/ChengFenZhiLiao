@@ -1,5 +1,5 @@
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_dynamic_libs
 
 project = Path(SPECPATH).resolve().parent
 datas, binaries, hidden = [], [], ['openpyxl']
@@ -8,6 +8,8 @@ for package in ('sounddevice', '_sounddevice_data'):
     datas.extend(package_data)
     binaries.extend(package_binaries)
     hidden.extend(package_hidden)
+
+binaries.extend(collect_dynamic_libs('sherpa_onnx'))
 
 analysis = Analysis(
     [str(project / 'electron_service.py')], pathex=[str(project)],

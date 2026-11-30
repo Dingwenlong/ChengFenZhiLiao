@@ -1,7 +1,7 @@
 {
   "name": "customer-call-workbench",
   "productName": "成分知了",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "private": true,
   "main": "main.cjs",
   "scripts": {

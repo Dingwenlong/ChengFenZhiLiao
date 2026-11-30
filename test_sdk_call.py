@@ -81,13 +81,14 @@ class SdkCallTests(unittest.TestCase):
             def seen(event,msg):
                 if event=='activity' and svc.call('activity',{})['runtime']['phase']=='listening':awake.set()
             svc.notify=seen
-            def speak(text,rate):
+            def speak(text,rate,voice_id,provider,key):
+                self.assertEqual((voice_id,provider),('linche','local'))
                 spoken.append(text);return array('h',[400]*(rate//20)).tobytes()
             try:
-                seed_demo(svc);cid=svc.call('start_call',{'queue_id':1})['call_id']
+                seed_demo(svc);svc.call('select_voice',{'voice_id':'linche'});cid=svc.call('start_call',{'queue_id':1})['call_id']
                 svc.call('mark_connected',{});svc.call('consent',{'sdk_authorized':True})
                 svc.call('settings',{'input_id':1,'output_id':2,'key':'offline-asr'})
-                with patch('electron_service.AgentWorker',side_effect=lambda *_: AgentWorker('fixture')), patch('guided_voice._sound',return_value=voice), patch('guided_voice._recognize',return_value='多少钱？'), patch('guided_voice.synthesize',side_effect=speak):
+                with patch('electron_service.AgentWorker',side_effect=lambda *_: AgentWorker('fixture')), patch('guided_voice._sound',return_value=voice), patch('guided_voice._recognize',return_value='多少钱？'), patch('voices.synthesize',side_effect=speak):
                     svc.call('bot_start',{'mode':'sdk'})
                     self.assertTrue(awake.wait(8));awake.clear();voice.remote_utterance()
                     self.assertTrue(awake.wait(12));self.assertIn('98 元',spoken[-1])

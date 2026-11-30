@@ -1,4 +1,5 @@
 import React,{useEffect,useRef,useState} from 'react';
+import NoticeAudition from './notice-audition';
 import {Bot,Send} from 'lucide-react';
 import {request,readError} from './shared';
 
@@ -38,8 +39,8 @@ export default function SdkDialogue({s,refresh}) {
     finally{setWaiting(false)}
   }
   if(!s.sdk_demo_enabled)return null;
-  return <section ref={thread} className="sdk-demo" aria-label="模拟客户工作台"><header><b><Bot size={17}/>模拟客户</b><span>{s.active?.purpose==='notice'?'客户通知 · 文字演示':s.sdk_demo_model==='live'?'在线模型 · 模拟文字':'离线模拟模型 · 真实 SDK 工作流'}</span></header>
-    {callId?<><TurnRecords turns={turns}/>{enabled?<form onSubmit={submit}><input aria-label="模拟客户输入" placeholder="模拟客户发言，例如：多少钱？" maxLength={300} value={text} onChange={e=>setText(e.target.value)}/><button type="submit" disabled={waiting||!text.trim()} aria-label="提交客户发言"><Send size={15}/>{waiting?'处理中':'提交客户发言'}</button></form>:<p>{s.runtime?.phase==='handoff'?'当前通话保持中，坐席可接手继续沟通。':'确认接通并登记授权后，可开始本次通话任务。'}</p>}</>:<p>在「客户资料」点击「今日名单」，选择模拟客户拨打。本窗口使用独立记录。</p>}
+  return <section ref={thread} className="sdk-demo" aria-label="模拟客户工作台"><header><b><Bot size={17}/>模拟客户</b><span>{s.active?.purpose==='notice'?'客户通知 · 本机模拟':s.sdk_demo_model==='live'?'在线模型 · 模拟文字':'离线模拟模型 · 真实 SDK 工作流'}</span></header>
+    {callId?<><TurnRecords turns={turns}/>{enabled&&s.active.purpose==='notice'&&<NoticeAudition key={callId} callId={callId}/>}{enabled?<form onSubmit={submit}><input aria-label="模拟客户输入" placeholder="模拟客户发言，例如：多少钱？" maxLength={300} value={text} onChange={e=>setText(e.target.value)}/><button type="submit" disabled={waiting||!text.trim()} aria-label="提交客户发言"><Send size={15}/>{waiting?'处理中':'提交客户发言'}</button></form>:<p>{s.runtime?.phase==='handoff'?'当前通话保持中，坐席可接手继续沟通。':'确认接通并登记授权后，可开始本次通话任务。'}</p>}</>:<p>在「客户资料」点击「今日名单」，选择模拟客户拨打。本窗口使用独立记录。</p>}
     {err&&<p role="alert">{err}</p>}
   </section>
 }

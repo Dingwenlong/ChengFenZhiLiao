@@ -89,7 +89,7 @@ class GuidedCallFlow(unittest.TestCase):
             self.messages.append(message)
             if state['runtime']['phase']=='listening':self.listening.set()
 
-    def speak(self,text,rate):
+    def speak(self,text,rate,*voice):
         self.texts.append(text)
         pcm=self.synthesis(text,rate)
         self.pcm.append(pcm)
@@ -106,7 +106,7 @@ class GuidedCallFlow(unittest.TestCase):
         def recognize(pcm,settings):
             self.assertIn(array('h',[1500]*40).tobytes(),pcm)
             return '多少钱？'
-        with patch('guided_voice._sound',return_value=self.audio),patch('guided_voice._recognize',side_effect=recognize),patch('guided_voice.synthesize',side_effect=self.speak):
+        with patch('guided_voice._sound',return_value=self.audio),patch('guided_voice._recognize',side_effect=recognize),patch('voices.synthesize',side_effect=self.speak):
             self.service.call('bot_start',{})
             self.assertTrue(self.listening.wait(15));self.listening.clear()
             self.audio.remote_utterance();self.assertTrue(self.listening.wait(15))
@@ -148,7 +148,7 @@ class GuidedCallFlow(unittest.TestCase):
         with patch('electron_service.AgentWorker', side_effect=local_model_for_test), \
              patch('guided_voice._sound', return_value=self.audio), \
              patch('guided_voice._recognize', side_effect=lambda *_: next(turns)), \
-             patch('guided_voice.synthesize', side_effect=self.speak):
+             patch('voices.synthesize', side_effect=self.speak):
             self.service.call('bot_start', {'mode': 'sdk'})
             worker = self.service.bot.thread
             self.assertTrue(self.listening.wait(10)); self.listening.clear()
@@ -172,7 +172,7 @@ class GuidedCallFlow(unittest.TestCase):
         self.connected();uploading=threading.Event();release=threading.Event()
         def slow_asr(*_):
             uploading.set();release.wait(10);return '多少钱'
-        with patch('guided_voice._sound',return_value=self.audio),patch('guided_voice.synthesize',side_effect=self.speak),patch('guided_voice._recognize',side_effect=slow_asr):
+        with patch('guided_voice._sound',return_value=self.audio),patch('voices.synthesize',side_effect=self.speak),patch('guided_voice._recognize',side_effect=slow_asr):
             self.service.call('bot_start',{})
             self.assertTrue(self.listening.wait(8));self.audio.remote_utterance();self.assertTrue(uploading.wait(5))
             worker=self.service.bot.thread

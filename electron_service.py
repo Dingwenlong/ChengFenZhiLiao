@@ -1,4 +1,5 @@
 """Private JSON-lines service owned by one Electron main process (no HTTP listener)."""
+import base64
 import json
 import os
 import queue
@@ -7,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import date
@@ -16,6 +18,7 @@ from ai_service import analyze, transcribe
 from catalog import Catalog, _now
 from customer_needs import CustomerNeeds
 from guided_voice import GuidedAgent
+import voices
 from media import Recorder, devices
 from product_dialogue import ProductDialogue, SdkDialogue
 from sdk_client import AgentWorker
@@ -96,13 +99,19 @@ class Service:
         self.notify = notify
         self.config = dict(key=os.getenv('DASHSCOPE_API_KEY', ''), workspace_id=os.getenv('DASHSCOPE_WORKSPACE_ID', ''),
                            caller_device='', agent_device='', input_id=None, output_id=None, auto_analyze=False,
-                           openai_key=os.getenv('OPENAI_API_KEY',''))
+                           openai_key=os.getenv('OPENAI_API_KEY',''),
+                           fish_key='' if self.demo_model else (os.getenv('FISH_API_KEY') or os.getenv('FISH_AUDIO_API_KEY','')))
+        with self.db._db() as db:
+            saved=db.execute('SELECT voice_id,provider FROM voice_defaults WHERE id=1').fetchone()
+        self.voice_id=saved['voice_id'] if saved and saved['voice_id'] in voices.BY_ID else voices.DEFAULT
+        self.voice_provider=saved['provider'] if saved and not self.demo_model and saved['provider'] in voices.PROVIDERS else 'local'
         self.active = self.serial = self.rec = self.bot = None
         self.voice_phase = None
         self.voice_token = None
         self.sdk_worker = self.sdk_dialogue = None
         self.sdk_mode = 'off'
         self.demo_pending = False
+        self.demo_clip = None
         self.previews = {}
         self.disposition = None
         self.lock = threading.RLock()
@@ -121,7 +130,7 @@ class Service:
         handler = getattr(self, 'op_' + op, None)
         if handler is None:
             raise ValueError('不支持的操作。')
-        if op=='sdk_demo_turn':return handler(**args)
+        if op in ('sdk_demo_turn','prepare_notice_audio','voice_sample'):return handler(**args)
         with self.lock:
             if self.closed:
                 raise ValueError('工作台已关闭。')
@@ -137,8 +146,38 @@ class Service:
         return call
 
     def _private_settings(self):
-        return {**{k:v for k,v in self.config.items() if k not in ('key','openai_key')},
-                'has_key':bool(self.config['key']),'has_openai_key':bool(self.config['openai_key'])}
+        return {**{k:v for k,v in self.config.items() if k not in ('key','openai_key','fish_key')},
+                'has_key':bool(self.config['key']),'has_openai_key':bool(self.config['openai_key']),
+                'voice_provider':self.voice_provider,'has_fish_key':bool(self.config['fish_key'])}
+
+    def _set_voice(self, ident, provider):
+        if ident not in voices.BY_ID or provider not in voices.PROVIDERS:
+            raise ValueError('请选择有效的数字人和语音服务。')
+        if self.demo_model and provider!='local':
+            raise ValueError('独立模拟工作台使用本机音色。')
+        if self.active and (ident,provider)!=(self.voice_id,self.voice_provider):
+            raise ValueError('本通已固定数字人，请结束通话后切换。')
+        with self.db._db(write=True) as db:
+            db.execute('''INSERT INTO voice_defaults VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET
+                voice_id=excluded.voice_id,provider=excluded.provider''',(ident,provider))
+        self.voice_id,self.voice_provider=ident,provider
+
+    def op_select_voice(self, voice_id):
+        self._set_voice(voice_id,self.voice_provider)
+        return True
+
+    def op_voice_sample(self, voice_id):
+        with self.lock:
+            if self.closed or self.active or voice_id not in voices.BY_ID:
+                raise ValueError('请在空闲时选择数字人试听。')
+            provider,key=self.voice_provider,self.config['fish_key']
+        line='您好，我是'+voices.BY_ID[voice_id].name+'。现在为您核对预约的时间和地点。'
+        rate=24000
+        pcm=voices.synthesize(line,rate,voice_id,provider,key)
+        with self.lock:
+            if self.closed or self.active or self.voice_provider!=provider:
+                raise ValueError('工作台状态已变化，试听已取消。')
+        return {'rate':rate,'pcm':base64.b64encode(pcm).decode('ascii')}
 
     def _wav(self, raw, *, must_exist=True):
         if not raw:
@@ -178,7 +217,7 @@ class Service:
             product['needs'] = json.loads(product.pop('needs_json'))
         return {**activity,
                 'sdk_demo_enabled':bool(self.demo_model),'sdk_demo_model':self.demo_model,
-                'notices':self.notices.list(),
+                'notices':self.notices.list(),'voices':voices.public_roster(),'voice_id':self.voice_id,
                 'single_auto':{'mode':self.sdk_mode, 'active':bool((self.sdk_worker or self.sdk_mode=='notice') and self.voice_phase!='handoff')},
                 'contacts': self.db.contacts(), 'queue': self.db.queue(),
                 'calls': calls, 'products': products, 'catalog': self.catalog.counts(),
@@ -274,7 +313,9 @@ class Service:
     def op_start_call(self, queue_id, mode='manual',scope_checked=False,revision=None):
         if self.demo_model and mode!='manual': raise ValueError('模拟工作台仅接受本地手动模拟，已禁止真实拨号。')
         if mode not in ('manual','tel','adb'): raise ValueError('请选择拨号方式。')
-        self.active = self.db.start_call(positive(queue_id),scope_checked=scope_checked,revision=revision)
+        voice=voices.BY_ID[self.voice_id]
+        self.active = self.db.start_call(positive(queue_id),scope_checked=scope_checked,revision=revision,
+                    voice=(voice.id,self.voice_provider,voices.reference(voice,self.voice_provider)))
         self.serial = self.disposition = self.voice_phase = None
         call = self._current()
         try:
@@ -297,10 +338,12 @@ class Service:
         self.db.mark_call(self._current()['id'],connected=True)
         return True
 
-    def op_consent(self,sdk_authorized=False):
+    def op_consent(self,sdk_authorized=False,fish_authorized=False):
         call=self._current()
-        if type(sdk_authorized) is not bool:raise ValueError('请明确确认本次授权。')
-        self.db.set_recording_consent(call['id'],sdk_authorized=sdk_authorized)
+        if type(sdk_authorized) is not bool or type(fish_authorized) is not bool:raise ValueError('请明确确认本次授权。')
+        self.db.set_recording_consent(call['id'],sdk_authorized=sdk_authorized,fish_authorized=fish_authorized)
+        if fish_authorized and call['voice_provider']=='fish' and not call['fish_consent_at']:
+            self.db.log('permission','坐席已登记本通播报文字交由 Fish Audio 合成的授权。',call['id'],call['contact_id'])
         if sdk_authorized and not call['sdk_authorized']:
             self.db.log('permission','坐席已登记本通必要问句与目录信息的 SDK 模型处理授权。',call['id'],call['contact_id'])
         if not call['recording_consent']:
@@ -346,6 +389,9 @@ class Service:
         if mode=='sdk' and (not call['connected_at'] or not call['sdk_authorized']):
             raise ValueError('请先确认本次已经接通，并登记本通 SDK 云处理授权。')
         if not self.db.can_stream(ident,cid): raise ValueError('请先核对营销许可并登记本次 AI 与云处理同意。')
+        if call['voice_provider']=='fish':
+            if not call['fish_consent_at']:raise ValueError('请先登记本通使用 Fish Audio 合成播报文字的授权。')
+            if not self.config['fish_key']:raise ValueError('请在设备设置中填写 Fish Audio API Key。')
         if (self.bot and self.bot.running) or self.sdk_dialogue: raise ValueError('当前 AI 已启动。')
         if not notice and not self.catalog.options(cid): raise ValueError('没有已生效、适用于本客户的产品答复，请核实资料。')
         dialogue=NoticeDialogue(self.db,call) if notice else ProductDialogue(self.db,self.catalog,self.profiles,cid,ident)
@@ -411,11 +457,21 @@ class Service:
             with self.lock:
                 if self.active==ident and self.voice_token is token and dialogue.completed(plan):
                     self.notify('changed','通知正文已完整播报，等待客户确认。')
+        def render_voice(plan,rate):
+            with self.lock:
+                if self.active!=ident or self.voice_token is not token or not dialogue.still_current(plan):
+                    raise ValueError('通话、授权或审核话术已变化，合成已停止。')
+                current=self._current()
+                if current['voice_provider']=='fish' and not current['fish_consent_at']:
+                    raise ValueError('本通 Fish Audio 授权已撤回。')
+                key=self.config['fish_key']
+            return voices.synthesize(plan['text'],rate,call['voice_id'],call['voice_provider'],key)
+
         bot=GuidedAgent(self.config['input_id'],self.config['output_id'],status,key=self.config['key'],
                         workspace_id=self.config['workspace_id'],get_initial=dialogue.initial,get_reply=reply,
                         can_process=dialogue.can_process,authorize=authorize,still_current=dialogue.still_current,
                         on_decline=declined,on_handoff=handoff,on_phase=phase_change,
-                        on_played=notice_played if notice else None)
+                        on_played=notice_played if notice else None,render_voice=render_voice)
         self.voice_token=token
         try: bot.start()
         except Exception:
@@ -429,6 +485,7 @@ class Service:
         return True
 
     def _end_sdk(self):
+        self.demo_clip=None
         worker,self.sdk_worker=self.sdk_worker,None
         self.sdk_mode='off';self.sdk_dialogue=None
         if worker:worker.stop()
@@ -440,10 +497,48 @@ class Service:
         self.notify('handoff','请接管原通话。独立电话会商需另一路服务。')
         return True
 
+    def _audition_dialogue(self,call_id):
+        if (not self.demo_model or self.closed or self.active!=call_id or self.sdk_mode!='notice'
+                or not isinstance(self.sdk_dialogue,NoticeDialogue) or not self.sdk_dialogue.can_process()):
+            raise ValueError('请在已接通并授权的模拟通知中试听。')
+        return self.sdk_dialogue
+
+    def op_prepare_notice_audio(self,call_id):
+        with self.lock:
+            dialogue=self._audition_dialogue(positive(call_id))
+            plan=dialogue.initial()
+            self.demo_clip=None
+            ident=self._current()['voice_id']
+        rate=16000
+        pcm=voices.synthesize(plan['text'],rate,ident,'local')
+        with self.lock:
+            if self._audition_dialogue(call_id) is not dialogue or not dialogue.still_current(plan):
+                raise ValueError('通知内容或授权已变化，试听已取消。')
+            token=uuid.uuid4().hex
+            self.demo_clip=dict(token=token,call_id=call_id,duration=len(pcm)/(2*rate),started=None)
+            return dict(token=token,rate=rate,pcm=base64.b64encode(pcm).decode('ascii'))
+
+    def op_notice_audio_event(self,call_id,token,event):
+        clip=self.demo_clip
+        if not clip or clip['token']!=token or clip['call_id']!=call_id:
+            if event in ('check','cancel'):return False
+            raise ValueError('本次试听已结束。')
+        if event=='cancel':
+            self.demo_clip=None;self.voice_phase='listening';self.notify('activity','本机试听已停止。');return True
+        dialogue=self._audition_dialogue(call_id)
+        if event=='check':return True
+        if event=='start' and clip['started'] is None:
+            clip['started']=time.monotonic();self.voice_phase='speaking';self.notify('activity','本机正在试听预约通知。');return True
+        if event=='finish' and clip['started'] is not None and time.monotonic()-clip['started']+.05>=clip['duration']:
+            if not dialogue.audition_completed():raise ValueError('通知已变化，请重新试听。')
+            self.demo_clip=None;self.voice_phase='listening';self.notify('changed','本机试听完成，等待模拟客户答复。');return True
+        raise ValueError('试听状态与本次播放进度不符。')
+
     def op_sdk_demo_turn(self,text):
         with self.lock:
             if not self.demo_model or not self.sdk_dialogue or self.demo_pending:raise ValueError('请在模拟工作台先开启单通自动，并等待上一轮完成。')
             if not isinstance(text,str) or not text.strip() or len(text)>500:raise ValueError('请填写简短的虚构客户问题。')
+            self.demo_clip=None
             dialogue=self.sdk_dialogue; ident=self._current()['id'];mode=self.sdk_mode
             self.demo_pending=True;self.voice_phase='thinking';self.notify('activity','正在核对本轮通知问题。' if mode=='notice' else '正在运行 SDK 模型工具。')
         try:
@@ -538,6 +633,7 @@ class Service:
         return dict(record=record,inputs=inputs,outputs=outputs,notes=notes)
 
     def op_settings(self,**values):
+        provider=values.pop('voice_provider',self.voice_provider)
         if any(k not in self.config for k in values): raise ValueError('不支持的设置项。')
         for k,v in values.items():
             if k in ('input_id','output_id'):
@@ -545,6 +641,11 @@ class Service:
             elif k=='auto_analyze':
                 if type(v) is not bool: raise ValueError('自动处理开关无效。')
             elif not isinstance(v,str): raise ValueError('设置值无效。')
+        if 'fish_key' in values and (self.demo_model or any(ch.isspace() for ch in values['fish_key'])):
+            raise ValueError('请在正式工作台输入有效的 Fish Audio 密钥。')
+        if provider=='fish' and not (values.get('fish_key') or self.config['fish_key']):
+            raise ValueError('请先填写 Fish Audio API Key 再启用在线音色。')
+        if provider!=self.voice_provider:self._set_voice(self.voice_id,provider)
         self.config.update(values);return self._private_settings()
 
     def op_process(self,call_id,kind):
@@ -604,6 +705,10 @@ def safe_error(exc):
 
 def main():
     import contextlib
+    # On Windows, first loading the native audio runtimes from a background thread
+    # can wait on the CRT stdin lock while the command loop blocks in readline.
+    import numpy
+    import sherpa_onnx
     # Some desktop/PyInstaller hosts select a legacy console encoding for pipes.
     for stream in (sys.stdin,sys.stdout):
         if hasattr(stream,'reconfigure'):stream.reconfigure(encoding='utf-8')
@@ -613,25 +718,31 @@ def main():
             sys.stdout.write(json.dumps(payload,ensure_ascii=False,allow_nan=False)+'\n');sys.stdout.flush()
     def event(name,message):send({'event':name,'message':message})
     folder=data_dir()
+    # Resolve the workspace before choosing the sidecar's private working directory.
+    model_path=voices.model_dir().resolve()
+    if os.name=='nt' and model_path.is_dir():
+        os.chdir(model_path)
     try:
         with exclusive_data(folder):
             svc=Service(folder,event)
             turn_slot=threading.BoundedSemaphore(1)
-            def run_turn(req):
+            sample_slots=threading.BoundedSemaphore(2)
+            def run_turn(req,slot):
                 try:
-                    result=svc.call('sdk_demo_turn',req.get('args',{}))
+                    result=svc.call(req['op'],req.get('args',{}))
                     send({'id':req['id'],'ok':True,'result':result})
                 except Exception as exc:
                     send({'id':req.get('id'),'ok':False,'error':safe_error(exc)})
-                finally: turn_slot.release()
+                finally: slot.release()
             try:
                 for line in sys.stdin:
                     ident=None
                     try:
                         request=json.loads(line);ident=request.get('id')
-                        if request.get('op')=='sdk_demo_turn' and svc.demo_model:
-                            if not turn_slot.acquire(blocking=False):raise ValueError('请等待上一轮文本处理。')
-                            threading.Thread(target=run_turn,args=(request,),daemon=True).start()
+                        if request.get('op')=='voice_sample' or (request.get('op') in ('sdk_demo_turn','prepare_notice_audio') and svc.demo_model):
+                            slot=sample_slots if request.get('op')=='voice_sample' else turn_slot
+                            if not slot.acquire(blocking=False):raise ValueError('请等待上一次语音或文字处理完成。')
+                            threading.Thread(target=run_turn,args=(request,slot),daemon=True).start()
                             continue
                         result=svc.call(request.get('op'),request.get('args',{}))
                         send({'id':ident,'ok':True,'result':result})

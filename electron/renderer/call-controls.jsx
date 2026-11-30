@@ -25,9 +25,10 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
       hint: '先告知本通目的、服务提供方、处理范围和保存期限，按客户实际答复登记。',
       fields: [
         { key:'consent',type:'checkbox',label:'客户同意本通 AI 参与、录音及百炼语音和摘要处理',required:true },
+        ...(call.voice_provider==='fish'?[{key:'fish',type:'checkbox',label:'允许 Fish Audio 合成本通语音',note:'告知客户，实际播报的文字（含本次通知的专属字段）会发送至 Fish Audio。'}]:[]),
         ...(!notice?[{ key:'sdk',type:'checkbox',label:'允许使用 OpenAI 单通自动',note:'另行确认客户同意将必要的问题文字和候选产品资料交给 OpenAI 判断需求。' }]:[]),
       ],
-      confirm: '登记同意',submit:v=>request('consent',{sdk_authorized:!!v.sdk}),
+      confirm: '登记同意',submit:v=>request('consent',{sdk_authorized:!!v.sdk,fish_authorized:!!v.fish}),
     });
   }
 
@@ -64,9 +65,9 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
     <div className="live-meta">
       <span><i className={'small-dot '+(call.recording_consent ? 'allowed' : 'pending')}/>{call.recording_consent ? '本通已获同意' : '等待登记本次同意'}</span>
       <span>{call.connected_at ? '已接通' : call.dialed_at ? '已拨出 · 待接通' : '准备拨号'}</span>
-      <span>{s.sdk_demo_enabled?'文字演示':s.recording ? '正在录音' : '未录音'}</span><span>{s.single_auto?.active?'单通自动运行中':s.bot?'AI 对话中':'AI 已停止'}</span>
+      <span>{s.sdk_demo_enabled?(notice?'本机模拟':'文字演示'):s.recording ? '正在录音' : '未录音'}</span><span>{s.single_auto?.active?'单通自动运行中':s.bot?'AI 对话中':'AI 已停止'}</span>
     </div>
-    {notice&&<div className="notice-outcome"><b>客户通知 · {call.notice?.name}</b>　{call.notice?.played_at?'已播完':'未播完'}
+    {notice&&<div className="notice-outcome"><b>客户通知 · {call.notice?.name}</b>　{call.notice?.played_at?'已播完':call.notice?.auditioned_at?'本机试听已播完':'未播完'}
       {call.notice?.suggested_quote&&<p>待坐席核对　“{call.notice.suggested_quote}”</p>}</div>}
     <div className="flow-actions">
       {!call.dialed_at && <Btn icon={PhoneCall} onClick={() => markCall(false)}>确认已拨出</Btn>}
@@ -79,6 +80,7 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
           {!call.sdk_authorized&&<Btn kind="quiet" onClick={confirmConsent}>补充 OpenAI 授权</Btn>}
           {!s.sdk_demo_enabled&&<Btn kind="quiet" onClick={()=>act(()=>request('bot_start'))}>使用本地规则对话</Btn>}
         </>}
+        {call.voice_provider==='fish'&&!call.fish_consent_at&&<Btn kind="quiet" onClick={confirmConsent}>补充 Fish Audio 授权</Btn>}
         <Btn kind="quiet" onClick={() => act(() => request('revoke'), '已撤回本次同意并停止采集。')}>客户撤回同意</Btn>
       </> : <Btn icon={ShieldCheck} disabled={!call.connected_at} kind="primary" onClick={confirmConsent}>登记本次同意</Btn>}
       <Btn icon={PhoneOff} onClick={finish}>登记通话结果</Btn>

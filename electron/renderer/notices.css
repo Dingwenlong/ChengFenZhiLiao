@@ -15,3 +15,5 @@
 .notice-outcome{padding:8px 0;color:var(--ink);font-size:13px}
 
 .case-label{display:block;max-width:16em;overflow-wrap:anywhere}.page-products:has(.handbook-types) .library-split{min-height:0}
+
+.notice-audition{display:flex;align-items:center;gap:8px;margin-top:8px}.notice-audition button{font-size:12px}

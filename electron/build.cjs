@@ -72,6 +72,11 @@ async function build(){
     await fs.cp(path.dirname(require('electron')),directory,{recursive:true,filter:source=>path.basename(source)!=='default_app.asar'});
     await archiveUi(staging,path.join(directory,'resources','app.asar'));
     await fs.copyFile(engine,path.join(directory,'resources','call-engine.exe'));
+    const voiceDest=path.join(directory,'resources','voices');
+    await fs.mkdir(voiceDest);
+    for(const filename of ['model.onnx','tokens.txt','lexicon.txt','phone.fst','date.fst','number.fst','speakers.txt','LICENSE.txt','NOTICE.txt','THIRD-PARTY.txt']){
+      await fs.copyFile(path.join(__dirname,'.voice-model',filename),path.join(voiceDest,filename));
+    }
     await bundleWorker(path.join(directory,'resources'));
     for (const file of ['使用说明.md','产品问答模板.csv','客户导入模板.csv','客户初配资料模板.csv']) {
       await fs.copyFile(path.join(__dirname,'..',file),path.join(directory,file));

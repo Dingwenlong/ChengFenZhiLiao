@@ -246,6 +246,15 @@ class NoticeDialogue:
             self.store._log(db,'notice','通知正文已完整播放到通话输出端。',self.call['id'],self.call['contact_id'])
             return True
 
+    def audition_completed(self):
+        # A local rehearsal never supplies a telephone playout receipt.
+        with self.store._db(write=True) as db:
+            if not self._current(db):return False
+            db.execute('INSERT INTO notice_turns(call_id,at,topic,reply,mode) VALUES(?,?,?,?,?)',
+                       (self.call['id'],_now(),'本机试听',self.item['body'],'audition'))
+            self.store._log(db,'notice','模拟通知已在本机播放完毕。',self.call['id'],self.call['contact_id'])
+            return True
+
 
 def public_receipt(db,call_id):
     row=db.execute('''SELECT n.*,q.case_ref,q.day AS scheduled_day FROM notice_receipts n
@@ -253,6 +262,7 @@ def public_receipt(db,call_id):
                       WHERE n.call_id=?''',(call_id,)).fetchone()
     if not row:return None
     item=dict(row);item.pop('signature');item['faqs']=json.loads(item['faqs'])
+    item['auditioned_at']=db.execute("SELECT max(at) FROM notice_turns WHERE call_id=? AND mode='audition'",(call_id,)).fetchone()[0]
     item['result']='已确认' if item['confirmed_at'] else '需跟进' if item['follow_up'] else '已播完待确认' if item['played_at'] else '未播完'
     return item
 

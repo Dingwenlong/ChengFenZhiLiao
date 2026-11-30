@@ -154,7 +154,7 @@ class GuidedAgent:
 
     def __init__(self, caller_input_id, reply_output_id, on_status, key=None, workspace_id=None,
                  *, get_initial, get_reply, authorize, can_process, on_decline=None,
-                 still_current=None, on_handoff=None, on_phase=None, on_played=None):
+                 still_current=None, on_handoff=None, on_phase=None, on_played=None, render_voice=None):
         self.source = caller_input_id
         self.sink = reply_output_id
         self.on_status = on_status
@@ -169,6 +169,7 @@ class GuidedAgent:
         self.on_handoff = on_handoff
         self.on_phase = on_phase or (lambda phase: None)
         self.on_played = on_played
+        self.render_voice = render_voice
         self.ended = threading.Event()
         self.thread = None
         self.turns = queue.Queue(maxsize=3)
@@ -259,7 +260,7 @@ class GuidedAgent:
             self.on_phase('interrupted')
             return
         self.on_phase('synthesizing')
-        pcm = self._wait_for_result(synthesize, plan['text'], self.output_rate)
+        pcm = self._wait_for_result(self.render_voice, plan, self.output_rate) if self.render_voice else self._wait_for_result(synthesize, plan['text'], self.output_rate)
         if not self._check_active() or generation != self.vad.generation:
             if plan.get('end') and not self.ended.is_set():
                 raise RuntimeError('请核对客户的新问题。')
