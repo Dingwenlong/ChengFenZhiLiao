@@ -65,6 +65,37 @@ class CallStoreTests(unittest.TestCase):
             self.assertEqual(self.store.make_queue(),300)
             self.assertFalse(any(r["contact_id"] in (first["contact_id"],second["contact_id"]) for r in self.store.queue()))
 
+    def test_contact_date_search_preserves_roster_history_and_never_enqueues(self):
+        self.add_numbers(4)
+        contacts = self.store.contacts()
+        self.store.set_permission(contacts[3]["id"], "pending")
+        previous, today = "2026-11-29", "2026-11-30"
+        with patch("store._today", return_value=previous):
+            self.assertEqual(self.store.make_queue(2), 2)
+            first_queue_id = self.store.queue()[0]["id"]
+            self.store.finish_call(self.store.start_call(first_queue_id), "no_answer")
+        with patch("store._today", return_value=today):
+            self.assertEqual(self.store.search_contacts(day=today), [])
+            self.assertEqual(self.store.queue(), [])
+            self.assertEqual(self.store.make_queue(), 2)
+            roster = self.store.search_contacts(day=today)
+            self.assertEqual([r["queue_id"] for r in roster], [r["id"] for r in self.store.queue()])
+            self.assertTrue(all(r["scheduled_day"] == today and r["queue_status"] == "queued" for r in roster))
+            history = self.store.search_contacts(day=previous)
+            self.assertEqual([r["queue_status"] for r in history], ["done", "queued"])
+            self.assertEqual(history[0]["queue_id"], first_queue_id)
+            self.assertEqual(history[1]["id"], roster[0]["id"])
+            self.assertNotEqual(history[1]["queue_id"], roster[0]["queue_id"])
+            self.assertEqual(self.store.search_contacts("客户1", today, "allowed", "queued"), [roster[0]])
+            self.assertEqual(self.store.search_contacts("客户1", previous, "blocked"), [])
+            with self.assertRaises(ValueError):
+                self.store.start_call(history[1]["queue_id"])
+            all_rows = self.store.search_contacts()
+            self.assertEqual([r["id"] for r in all_rows], [r["id"] for r in contacts])
+            self.assertEqual([r["scheduled_day"] for r in all_rows], [previous,today,today,None])
+            with self.assertRaises(ValueError):
+                self.store.search_contacts(day="2026-02-31")
+
     def test_data_consistency_and_deletion(self):
         self.add_numbers(1)
         self.store.make_queue()

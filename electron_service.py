@@ -20,6 +20,7 @@ from media import Recorder, devices
 from product_dialogue import ProductDialogue, SdkDialogue
 from sdk_client import AgentWorker
 from sdk_sessions import SdkReceipts, demo_mode, seed_demo
+from notices import NoticeBook, NoticeDialogue, RECIPIENT_HEADERS, public_receipt
 from store import Store
 
 PHASE_LABELS = {
@@ -85,6 +86,7 @@ class Service:
         fresh = not (self.folder/'calls.sqlite3').exists()
         self.demo_model = demo_mode(self.folder)
         self.db = Store(self.folder)
+        self.notices = NoticeBook(self.db)
         self.sdk_receipts = SdkReceipts(self.db)
         self.catalog = Catalog(self.folder)
         self.profiles = CustomerNeeds(self.folder)
@@ -130,6 +132,8 @@ class Service:
             raise ValueError('请先开始一通联系。')
         call=self.db.get_call(self.active)
         call['sdk_authorized']=bool(call.get('sdk_consent_at'))
+        if call['purpose']=='notice':
+            with self.db._db() as db:call['notice']=public_receipt(db,call['id'])
         return call
 
     def _private_settings(self):
@@ -163,7 +167,9 @@ class Service:
             calls = [dict(r) for r in db.execute('''SELECT a.id,a.contact_id,a.started_at,a.ended_at,a.outcome,
                 a.dialed_at,a.connected_at,a.converted,
                 a.recording_consent,(a.recording<>'') AS recording,(a.transcript<>'') AS has_transcript,
-                (a.analysis<>'{}') AS has_analysis,c.name,c.phone FROM calls a JOIN contacts c ON a.contact_id=c.id ORDER BY a.id DESC''')]
+                (a.analysis<>'{}') AS has_analysis,c.name,c.phone,a.purpose,n.name AS notice_name,n.played_at,n.confirmed_at,n.follow_up,q.case_ref
+                FROM calls a JOIN contacts c ON a.contact_id=c.id JOIN daily_queue q ON a.queue_id=q.id
+                LEFT JOIN notice_receipts n ON n.call_id=a.id ORDER BY a.id DESC''')]
             products = [dict(r) for r in db.execute('''SELECT e.*, (SELECT count(*) FROM product_faq f WHERE f.product_id=e.product_id AND f.version=e.version) AS questions,
                 CASE WHEN starts>? THEN '待生效' WHEN EXISTS(SELECT 1 FROM product_editions n WHERE n.product_id=e.product_id AND n.version>e.version AND n.starts<=?) THEN '已替代'
                 WHEN e.status='停用' THEN '已停用' WHEN ends IS NOT NULL AND ends<=? THEN '已过期' ELSE '有效' END AS effective_status
@@ -172,7 +178,8 @@ class Service:
             product['needs'] = json.loads(product.pop('needs_json'))
         return {**activity,
                 'sdk_demo_enabled':bool(self.demo_model),'sdk_demo_model':self.demo_model,
-                'single_auto':{'mode':self.sdk_mode, 'active':bool(self.sdk_worker and self.voice_phase!='handoff')},
+                'notices':self.notices.list(),
+                'single_auto':{'mode':self.sdk_mode, 'active':bool((self.sdk_worker or self.sdk_mode=='notice') and self.voice_phase!='handoff')},
                 'contacts': self.db.contacts(), 'queue': self.db.queue(),
                 'calls': calls, 'products': products, 'catalog': self.catalog.counts(),
                 'active': self._current() if self.active else None, 'recording': bool(self.rec),
@@ -231,15 +238,43 @@ class Service:
         self.previews.pop(contact_id,None)
         return True
 
+    def op_search_contacts(self, keyword='', day='', permission='', status=''):
+        return self.db.search_contacts(keyword, day, permission, status)
+
+    def op_publish_notice(self,record):
+        return self.notices.save_version(record)
+
+    def op_notice_headers(self,code,version):
+        for item in self.notices.list():
+            if (item['code'],item['version'])==(code,version):
+                return [*RECIPIENT_HEADERS,*item['fields']]
+        raise ValueError('通知版本不存在。')
+
+    def op_notice_file(self,kind,path,code=None):
+        return self.notices.prepare_file(kind,path,code)
+
+    def op_notice_commit(self,token):
+        return self.notices.confirm_file(token)
+
+    def op_schedule_notice(self,contact_id,code,day,params,case_ref='',queue_id=None):
+        return self.notices.manual(positive(contact_id),code,day,case_ref,params,queue_id)
+
+    def op_preview_notice(self,queue_id,question=None):
+        return self.notices.preview(positive(queue_id),question)
+
+    def op_review_notice(self,call_id,action,quote=''):
+        self.db.review_notice(positive(call_id),{'action':action,'quote':quote})
+        return True
+
     def op_make_queue(self):
         added=self.db.make_queue(300)
         self.db.log('queue',f'已生成今日名单，本次新增 {added} 位客户。')
         return added
 
-    def op_start_call(self, queue_id, mode='manual'):
+    def op_start_call(self, queue_id, mode='manual',scope_checked=False,revision=None):
         if self.demo_model and mode!='manual': raise ValueError('模拟工作台仅接受本地手动模拟，已禁止真实拨号。')
         if mode not in ('manual','tel','adb'): raise ValueError('请选择拨号方式。')
-        self.active = self.db.start_call(positive(queue_id))
+        self.active = self.db.start_call(positive(queue_id),scope_checked=scope_checked,revision=revision)
         self.serial = self.disposition = self.voice_phase = None
         call = self._current()
         try:
@@ -303,15 +338,27 @@ class Service:
 
     def op_bot_start(self,mode='rules'):
         call=self._current(); cid=call['contact_id']; ident=call['id']
-        if mode not in ('rules','sdk'):raise ValueError('请选择有效的通话模式。')
-        if self.demo_model and mode!='sdk':raise ValueError('模拟窗口请使用 SDK 单通自动。')
+        notice=call['purpose']=='notice'
+        if mode not in ('rules','sdk','notice') or notice != (mode=='notice'):
+            raise ValueError('通话模式与本次任务用途不符。')
+        if notice and not call['seat_confirmed_connection_at']:raise ValueError('请先确认本次通知电话已接通。')
+        if self.demo_model and mode=='rules':raise ValueError('模拟窗口请使用单通自动。')
         if mode=='sdk' and (not call['connected_at'] or not call['sdk_authorized']):
             raise ValueError('请先确认本次已经接通，并登记本通 SDK 云处理授权。')
         if not self.db.can_stream(ident,cid): raise ValueError('请先核对营销许可并登记本次 AI 与云处理同意。')
-        if (self.bot and self.bot.running) or self.sdk_worker: raise ValueError('当前 AI 已启动。')
-        if not self.catalog.options(cid): raise ValueError('没有已生效、适用于本客户的产品答复，请核实资料。')
-        dialogue=ProductDialogue(self.db,self.catalog,self.profiles,cid,ident)
+        if (self.bot and self.bot.running) or self.sdk_dialogue: raise ValueError('当前 AI 已启动。')
+        if not notice and not self.catalog.options(cid): raise ValueError('没有已生效、适用于本客户的产品答复，请核实资料。')
+        dialogue=NoticeDialogue(self.db,call) if notice else ProductDialogue(self.db,self.catalog,self.profiles,cid,ident)
         token=object()
+        if notice:
+            self.sdk_dialogue=dialogue;self.sdk_mode='notice'
+            if self.demo_model:
+                self.voice_token=token
+                plan=dialogue.initial()
+                if not dialogue.authorize(plan,'preview'):
+                    self.op_bot_stop();raise ValueError('通知或授权已失效。')
+                self.voice_phase='listening'
+                return {'mode':'notice','phase':'listening','plan':plan}
         if mode=='sdk':
             self.sdk_worker=AgentWorker(self.demo_model or 'live',self.config['openai_key'])
             dialogue=SdkDialogue(self.db,self.catalog,self.profiles,cid,ident,self.sdk_worker)
@@ -347,6 +394,7 @@ class Service:
                     self.disposition='declined';self.notify('changed','已记录拒绝后续营销，请核对并结束通话。')
         def reply(text):
             result=dialogue.reply(text)
+            if notice and result['kind']=='ack':self.notify('changed','客户给出收悉答复，请坐席核实。')
             if result.get('withdraw'):
                 with self.lock:
                     if self.active==ident and self.voice_token is token:
@@ -359,10 +407,15 @@ class Service:
         def authorize(plan):
             if not dialogue.authorize(plan):return False
             return mode!='sdk' or self.sdk_receipts.add(ident,'sdk',plan)
+        def notice_played(plan):
+            with self.lock:
+                if self.active==ident and self.voice_token is token and dialogue.completed(plan):
+                    self.notify('changed','通知正文已完整播报，等待客户确认。')
         bot=GuidedAgent(self.config['input_id'],self.config['output_id'],status,key=self.config['key'],
                         workspace_id=self.config['workspace_id'],get_initial=dialogue.initial,get_reply=reply,
                         can_process=dialogue.can_process,authorize=authorize,still_current=dialogue.still_current,
-                        on_decline=declined,on_handoff=handoff,on_phase=phase_change)
+                        on_decline=declined,on_handoff=handoff,on_phase=phase_change,
+                        on_played=notice_played if notice else None)
         self.voice_token=token
         try: bot.start()
         except Exception:
@@ -392,7 +445,7 @@ class Service:
             if not self.demo_model or not self.sdk_dialogue or self.demo_pending:raise ValueError('请在模拟工作台先开启单通自动，并等待上一轮完成。')
             if not isinstance(text,str) or not text.strip() or len(text)>500:raise ValueError('请填写简短的虚构客户问题。')
             dialogue=self.sdk_dialogue; ident=self._current()['id'];mode=self.sdk_mode
-            self.demo_pending=True;self.voice_phase='thinking';self.notify('activity','正在运行 SDK 模型工具。')
+            self.demo_pending=True;self.voice_phase='thinking';self.notify('activity','正在核对本轮通知问题。' if mode=='notice' else '正在运行 SDK 模型工具。')
         try:
             plan=dialogue.reply(text)
             with self.lock:
@@ -402,10 +455,11 @@ class Service:
                 elif not dialogue.still_current(plan):
                     raise ValueError('目录或授权已变更，请重新核实。')
                 else:
-                    if not self.sdk_receipts.add(ident,mode,plan):raise ValueError('本通授权已结束。')
-                    self.db.log('voice','已记录本轮 SDK 文本演示结果。',ident,dialogue.contact_id)
+                    ok=dialogue.authorize(plan,'preview') if mode=='notice' else self.sdk_receipts.add(ident,mode,plan)
+                    if not ok:raise ValueError('本通授权已结束。')
+                    self.db.log('voice','已记录本轮文本演示结果。',ident,self._current()['contact_id'])
                     if plan.get('declined'):
-                        self.db.set_permission(dialogue.contact_id,'blocked','模拟客户拒绝后续营销');self.disposition='declined'
+                        self.db.set_permission(self._current()['contact_id'],'blocked','模拟客户要求停止联系');self.disposition='declined'
                     if plan.get('end'):self.op_handoff()
                     else:self.voice_phase='listening'
                 self.notify('changed','本轮文本演示已结束。')
@@ -425,12 +479,13 @@ class Service:
             self.db.log('voice','已停止本通 AI。',self.active)
         return True
 
-    def op_finish(self,outcome,auto_analyze=None,hangup_adb=False,converted=False,connected=None):
+    def op_finish(self,outcome,auto_analyze=None,hangup_adb=False,converted=False,connected=None,notice_result=None):
         call=self._current();ident=call['id']
         outcome=self.disposition or outcome
-        self.db.check_result(call,outcome,converted,connected)
+        answered=self.db.check_result(call,outcome,converted,connected)
+        self.db.check_notice_result(call,notice_result,answered)
         if hangup_adb and self.serial: adb_command(['input','keyevent','KEYCODE_ENDCALL'],self.serial)
-        self.op_bot_stop(); self.op_record_stop();self.db.finish_call(ident,outcome,converted,connected)
+        self.op_bot_stop(); self.op_record_stop();self.db.finish_call(ident,outcome,converted,connected,notice_result)
         self.active=self.serial=self.disposition=None
         call=self.db.get_call(ident)
         if (self.config['auto_analyze'] if auto_analyze is None else auto_analyze) and call['recording'] and call['recording_consent']:
@@ -439,7 +494,11 @@ class Service:
         return True
 
     def op_call_detail(self,call_id):
-        ident=positive(call_id);return {'call':self.db.get_call(ident),'audit':self.catalog.history(ident),'sdk_turns':self.sdk_receipts.for_call(ident)}
+        ident=positive(call_id)
+        with self.db._db() as db:
+            notice=public_receipt(db,ident)
+            turns=[dict(r) for r in db.execute('SELECT * FROM notice_turns WHERE call_id=? ORDER BY id',(ident,))] if notice else []
+        return {'call':self.db.get_call(ident),'audit':self.catalog.history(ident),'sdk_turns':self.sdk_receipts.for_call(ident),'notice':notice,'notice_turns':turns}
 
     def op_product_detail(self, product_id, version):
         if not isinstance(product_id,str) or not product_id.strip():
@@ -512,7 +571,9 @@ class Service:
                 if kind in ('asr','both'):
                     text=transcribe(self._wav(call['recording']),key,space);self.db.save_transcript(ident,text)
                     self.db.log('analysis','录音转写已保存。',ident,call['contact_id'])
-                if kind in ('facts','both'): self.db.save_analysis(ident,analyze(text,key,space))
+                if kind in ('facts','both'):
+                    facts = analyze(text,key,space,purpose='notice') if call['purpose']=='notice' else analyze(text,key,space)
+                    self.db.save_analysis(ident,facts)
                 if kind in ('facts','both'): self.db.log('analysis','关键信息与引文已保存。',ident,call['contact_id'])
                 message=f'第 {ident} 通的处理结果已保存。'
             except Exception as exc:

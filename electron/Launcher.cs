@@ -7,7 +7,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("成分知了")]
 [assembly: AssemblyDescription("打开同目录下的 Electron 工作台")]
 [assembly: AssemblyProduct("成分知了")]
-[assembly: AssemblyVersion("2.2.0.0")]
+[assembly: AssemblyVersion("2.3.0.0")]
 
 internal static class Launcher
 {

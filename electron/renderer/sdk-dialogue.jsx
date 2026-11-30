@@ -20,7 +20,8 @@ export default function SdkDialogue({s,refresh}) {
   const enabled=s.single_auto?.active&&s.sdk_demo_enabled;
   async function load(id,ticket) {
     const result=await request('call_detail',{call_id:id});
-    if(generation.current===ticket)setTurns((result.sdk_turns||[]).map(row=>({...row,question:questions.current.get(row.id)||''})));return result.sdk_turns||[];
+    const list=result.notice?(result.notice_turns||[]).map(r=>({...r,source:result.notice.source,version:result.notice.version})):result.sdk_turns||[];
+    if(generation.current===ticket)setTurns(list.map(row=>({...row,question:questions.current.get(row.id)||''})));return list;
   }
   useEffect(()=>{
     const ticket=++generation.current;questions.current.clear();setTurns([]);setText('');setErr('');
@@ -37,8 +38,8 @@ export default function SdkDialogue({s,refresh}) {
     finally{setWaiting(false)}
   }
   if(!s.sdk_demo_enabled)return null;
-  return <section ref={thread} className="sdk-demo" aria-label="模拟客户工作台"><header><b><Bot size={17}/>模拟客户</b><span>{s.sdk_demo_model==='live'?'在线模型 · 模拟文字':'离线模拟模型 · 真实 SDK 工作流'}</span></header>
-    {callId?<><TurnRecords turns={turns}/>{enabled?<form onSubmit={submit}><input aria-label="模拟客户输入" placeholder="模拟客户发言，例如：多少钱？" maxLength={300} value={text} onChange={e=>setText(e.target.value)}/><button type="submit" disabled={waiting||!text.trim()} aria-label="提交客户发言"><Send size={15}/>{waiting?'处理中':'提交客户发言'}</button></form>:<p>{s.runtime?.phase==='handoff'?'当前通话保持中，坐席可接手继续沟通。':'确认接通并登记授权后，可开启单通自动。'}</p>}</>:<p>打开「通话准备」选择模拟客户。本窗口使用独立记录。</p>}
+  return <section ref={thread} className="sdk-demo" aria-label="模拟客户工作台"><header><b><Bot size={17}/>模拟客户</b><span>{s.active?.purpose==='notice'?'客户通知 · 文字演示':s.sdk_demo_model==='live'?'在线模型 · 模拟文字':'离线模拟模型 · 真实 SDK 工作流'}</span></header>
+    {callId?<><TurnRecords turns={turns}/>{enabled?<form onSubmit={submit}><input aria-label="模拟客户输入" placeholder="模拟客户发言，例如：多少钱？" maxLength={300} value={text} onChange={e=>setText(e.target.value)}/><button type="submit" disabled={waiting||!text.trim()} aria-label="提交客户发言"><Send size={15}/>{waiting?'处理中':'提交客户发言'}</button></form>:<p>{s.runtime?.phase==='handoff'?'当前通话保持中，坐席可接手继续沟通。':'确认接通并登记授权后，可开始本次通话任务。'}</p>}</>:<p>在「客户资料」点击「今日名单」，选择模拟客户拨打。本窗口使用独立记录。</p>}
     {err&&<p role="alert">{err}</p>}
   </section>
 }

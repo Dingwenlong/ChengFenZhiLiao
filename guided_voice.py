@@ -154,7 +154,7 @@ class GuidedAgent:
 
     def __init__(self, caller_input_id, reply_output_id, on_status, key=None, workspace_id=None,
                  *, get_initial, get_reply, authorize, can_process, on_decline=None,
-                 still_current=None, on_handoff=None, on_phase=None):
+                 still_current=None, on_handoff=None, on_phase=None, on_played=None):
         self.source = caller_input_id
         self.sink = reply_output_id
         self.on_status = on_status
@@ -168,6 +168,7 @@ class GuidedAgent:
         self.on_decline = on_decline
         self.on_handoff = on_handoff
         self.on_phase = on_phase or (lambda phase: None)
+        self.on_played = on_played
         self.ended = threading.Event()
         self.thread = None
         self.turns = queue.Queue(maxsize=3)
@@ -288,6 +289,9 @@ class GuidedAgent:
                 if index == 0:
                     self.on_phase('speaking')
             output.stop()  # Drain the last small hardware buffer at a normal end.
+            if (self.on_played and self._check_active() and generation == self.vad.generation
+                    and self.still_current(plan)):
+                self.on_played(plan)
         finally:
             if output.active:
                 output.abort()

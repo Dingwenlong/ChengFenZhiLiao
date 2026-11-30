@@ -57,8 +57,6 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
 .handoff { flex: 0 0 auto; }
 
 /* A pane owns its overflow. Page headers and chat composer stay in the frame. */
-.desk-page { flex: 1 1 0; min-height: 0; overflow: hidden auto; }
-.desk-hero,.call-sheet,.desk-roster { flex-shrink: 0; }
 .page-body {
   flex: 1 1 0;
   display: flex;
@@ -67,7 +65,8 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
   overflow: hidden;
   padding-bottom: clamp(16px,2.6vh,32px);
 }
-.page-head, .tabs-row, .rehearsal-right > .sub-head, .ask { flex: 0 0 auto; }
+.page-tools, .tabs-row, .rehearsal-right > .sub-head, .ask { flex: 0 0 auto; }
+.rehearsal-right > .sub-head { justify-content: flex-end; }
 .page-body > .library-split, .page-body > .rehearsal {
   flex: 1 1 0;
   height: auto;
@@ -76,7 +75,7 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
 }
 .index-panel, .rehearsal-right { min-height: 0; overflow: hidden; }
 .index-panel > .search, .index-panel > select { flex-shrink: 0; }
-.index-items, .reader, .rehearsal-left, .chat-area, .drawer-list {
+.index-items, .reader, .rehearsal-left, .chat-area {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -85,10 +84,9 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
 .settings-grid { flex: 1 1 0; min-height: 0; overflow: hidden auto; align-items: start; }
 .settings-grid .setting-block { min-width: 0; }
 .settings-grid select, .settings-grid input { max-width: 100%; }
-.desk-page .drawer-cover, .scrim { top: var(--header-height); }
-.drawer { min-height: 0; }
+.scrim { top: var(--header-height); }
 .dialog { max-height: 100%; }
-.app-shell:has(.drawer-cover,.scrim) .global-nav :is(nav,.app-utilities) { pointer-events: none; }
+.app-shell:has(.scrim) .global-nav :is(nav,.app-utilities) { pointer-events: none; }
 
 /* A wider hit target surrounds the narrow, inset thumb. */
 *::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -120,7 +118,6 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
   .global-nav nav { min-width: 0; gap: 0; overflow-x: auto; }
   .global-nav nav button { padding: 7px; font-size: 13px; }
   .window-action { width: 29px; height: 31px; }
-  .page-head { flex-wrap: wrap; }
 }
 /* At large zoom or an unusually short work area, stack both columns into a
    single scrolling page instead of leaving unusably short internal panes. */
@@ -131,8 +128,6 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
   .index-items { max-height: 32vh; }
   .reader, .rehearsal-left, .rehearsal-right, .settings-grid { overflow: visible; }
   .chat-area { min-height: 80px; max-height: 50vh; }
-  .hero-actions { flex-wrap: wrap; }
-  .desk-hero h1 { white-space: normal; }
 }
 @media (forced-colors:active) {
   .window-action { color: ButtonText; }

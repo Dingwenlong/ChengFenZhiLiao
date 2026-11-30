@@ -9,8 +9,10 @@ const { fileURLToPath } = require('node:url');
 
 const applicationTitle = '成分知了';
 const entry = path.join(__dirname, 'ui-dist', 'index.html');
-const exposed = new Set(['snapshot','activity','product_detail','preview','profile','permission','make_queue','start_call','mark_dialed','mark_connected','consent','revoke','record_start','record_stop','bot_start','bot_stop','sdk_demo_turn','handoff','finish','call_detail','delete_media','devices','settings','process']);
+const exposed = new Set(['review_notice','publish_notice','notice_commit','schedule_notice','preview_notice','snapshot','activity','product_detail','search_contacts','preview','profile','permission','make_queue','start_call','mark_dialed','mark_connected','consent','revoke','record_start','record_stop','bot_start','bot_stop','sdk_demo_turn','handoff','finish','call_detail','delete_media','devices','settings','process']);
 const templates = new Map([
+  ['notices',['通知话术模板','通知编号,版本,名称,通知正文,问题,审核答复,来源,有效起始,有效截止,状态']],
+  ['notice_cases',['通知名单模板','手机号,排期,业务事项号']],
   ['contacts',['客户导入模板','姓名,手机号']],
   ['profiles',['客户初配资料模板','手机号,客户需求标签,资料来源,预选产品编号']],
   ['products',['产品问答模板','产品编号,版本,产品名称,话题/问题,标准答复,来源,有效起始,有效截止,状态,适用需求']],
@@ -109,17 +111,21 @@ function bindIpc(){
     if (!exposed.has(op) || !args || typeof args!=='object' || Array.isArray(args) || Buffer.byteLength(JSON.stringify(args))>256*1024) throw new Error('请求类型或参数无效。');
     return call(op,args);
   });
-  handler('desk:import',async kind=>{
+  handler('desk:import',async (kind,context={})=>{
     if (!templates.has(kind)) throw new Error('文件类型无效。');
     const result=await dialog.showOpenDialog(window,{title:templates.get(kind)[0].replace('模板','')+' · 选择数据文件',properties:['openFile'],filters:[{name:'CSV 或 Excel 文件',extensions:['csv','xlsx']}]});
     if (result.canceled || result.filePaths.length!==1) return null;
     const file=result.filePaths[0];const info=await fs.stat(file);
     if (!info.isFile() || !/\.(csv|xlsx)$/i.test(file) || info.size>30*1024*1024) throw new Error('请选择 30 MB 以内的 CSV 或 XLSX 文件。');
+    if(kind==='notices'||kind==='notice_cases'){
+      return call('notice_file',{kind:kind==='notices'?'definitions':'recipients',path:file,code:context.code||null});
+    }
     return call('import_file',{kind,path:file});
   });
-  handler('desk:save-template',async kind=>{
+  handler('desk:save-template',async (kind,context={})=>{
     if (!templates.has(kind)) throw new Error('模板类型无效。');
-    const [name,line]=templates.get(kind);
+    const [name,standard]=templates.get(kind);
+    const line=kind==='notice_cases'?(await call('notice_headers',{code:context.code,version:context.version})).join(','):standard;
     const chosen=await dialog.showSaveDialog(window,{title:'保存导入模板',defaultPath:name+'.csv',filters:[{name:'CSV',extensions:['csv']}]});
     if (chosen.canceled || !chosen.filePath) return false;
     if (path.extname(chosen.filePath).toLowerCase()!=='.csv') throw new Error('模板文件应使用 .csv 后缀。');

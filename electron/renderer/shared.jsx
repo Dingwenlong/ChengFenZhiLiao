@@ -8,6 +8,14 @@ export const outcome={active:'进行中',connected:'接通并结束',remote_hang
 export const permissions={pending:'待确认',allowed:'已获营销同意',blocked:'停止联系'};
 export const states={queued:'待拨打',active:'进行中',done:'已完成'};
 export const names={summary:'通话摘要',needs:'客户需求',next_action:'下一步',follow_up_time:'回访时间',customer_intent:'明确表达的意向'};
+export function PageTools({summary, children}) {
+  return (
+    <div className="page-tools">
+      {summary && <p>{summary}</p>}
+      {children && <div className="tools">{children}</div>}
+    </div>
+  );
+}
 export function Btn({children,icon:Icon,kind='plain',...props}){return <button className={'btn '+kind} {...props}>{Icon&&<Icon size={16} strokeWidth={1.8}/>}<span>{children}</span></button>}
 export function Badge({value,text}){return <span className={'badge '+({allowed:'green',connected:'green',done:'green',active:'blue','有效':'green','待生效':'amber',declined:'rose',blocked:'rose',pending:'amber'}[value]||'neutral')}><i/>{text||value}</span>}
 export function SearchBox({v,set,placeholder='搜索姓名或手机号'}){return <label className="search"><Search size={15}/><input aria-label={placeholder} placeholder={placeholder} value={v} onChange={e=>set(e.target.value)}/>{v&&<button aria-label="清除搜索" onClick={()=>set('')}><X size={14}/></button>}</label>}

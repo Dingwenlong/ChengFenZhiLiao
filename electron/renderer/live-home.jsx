@@ -1,5 +1,5 @@
 import React, {useEffect, useRef, useState} from 'react';
-import {Activity, ArrowUpRight, AudioLines, Check, ChevronDown, Circle, Clock3, FileText, Hand, Headphones, Inbox, MessageCircle, Phone, PhoneOutgoing, Radio, Volume2, X} from 'lucide-react';
+import {Check, ChevronDown, Circle, FileText, Hand, Headphones, Inbox, MessageCircle, Phone, PhoneOutgoing, Volume2, X} from 'lucide-react';
 import idleImage from './assets/assistant/idle.webp';
 import dialingImage from './assets/assistant/dialing.webp';
 import listeningImage from './assets/assistant/listening.webp';
@@ -25,7 +25,6 @@ const statFields=[
   ['total','总拨打','今日已确认拨出的通话次数'],['connected','拨打成功','今日拨出且确认接通的通话次数'],['no_answer','未接听','本次结果由坐席登记为无人接听'],
   ['converted','有成效','坐席已确认成交的接通电话'],['remote_hangup','被挂断','电话接通后，对方提前挂断'],['success_rate','成功率','接通数 ÷ 总拨打数，按百分比显示'],
 ];
-const dateLabel = d=>new Intl.DateTimeFormat('zh-CN',{month:'long',day:'numeric',weekday:'long'}).format(new Date(d+'T12:00:00'));
 const clockLabel = d=> {const t=new Date(d);return Number.isNaN(t.getTime())?'':t.toLocaleTimeString('zh-CN',{hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit'})};
 
 function ActivityFigure({runtime,controls}) {
@@ -66,16 +65,23 @@ function Metrics({stats}){
   })}</dl>;
 }
 
-function EventLog({logs,goArchive}){
+function EventLog({logs}){
   const [filter,setFilter]=useState('all');
   const list=filter==='all'?logs:logs.filter(r=>r.call_id);
   return <section className="live-journal" aria-labelledby="journal-title"><div className="journal-head"><h2 id="journal-title">运行日志</h2><select aria-label="筛选运行日志" value={filter} onChange={e=>setFilter(e.target.value)}><option value="all">全部事件</option><option value="calls">通话事件</option></select></div>
     <div className="journal-scroll" tabIndex={0} aria-label="今日运行日志">{list.length?<ol>{list.map((r,i)=><li key={r.id} className={i===0?'recent':''}><time dateTime={r.at}>{clockLabel(r.at)}</time><i aria-hidden="true"/><p>{r.message}{r.call_id!=null&&<span>通话 #{r.call_id}</span>}</p></li>)}</ol>:<div className="journal-empty"><Inbox size={22} strokeWidth={1.5}/><span>{filter==='all'?'今天还没有运行记录':'今天还没有通话事件'}</span></div>}</div>
-    <div className="journal-foot"><Clock3 size={13}/><span>按事件发生时间排列</span><button type="button" onClick={goArchive}>通话记录 <ArrowUpRight size={14}/></button></div>
   </section>;
 }
 
-export default function LiveHome({s,goDesk,goArchive,controls,refresh}){
-  return <main className="live-home"><section className="live-left"><header className="live-heading"><div><h1>通话现场</h1><p>{dateLabel(s.date)}</p></div><button type="button" className="live-prepare" onClick={goDesk}>通话准备 <ArrowUpRight size={17}/></button></header>
-    <Metrics stats={s.stats}/><SdkDialogue s={s} refresh={refresh}/><EventLog logs={s.logs||[]} goArchive={goArchive}/></section><ActivityFigure runtime={s.runtime} controls={controls}/></main>;
+export default function LiveHome({s,controls,refresh}){
+  return (
+    <main className="live-home" aria-labelledby="nav-live">
+      <section className="live-left">
+        <Metrics stats={s.stats}/>
+        <SdkDialogue s={s} refresh={refresh}/>
+        <EventLog logs={s.logs || []}/>
+      </section>
+      <ActivityFigure runtime={s.runtime} controls={controls}/>
+    </main>
+  );
 }
