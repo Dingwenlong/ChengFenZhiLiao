@@ -15,6 +15,7 @@ class ActivityTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name)
         self.s = Service(self.folder)
+        self.s.op_settings(audio_transport='local')
         self.addCleanup(lambda: self.s.call('shutdown', {'force':True}) if not self.s.closed else None)
         rows = self.folder/'simulated.csv'
         with rows.open('w', encoding='utf-8-sig', newline='') as f:
@@ -32,6 +33,17 @@ class ActivityTests(unittest.TestCase):
 
     def activity(self):
         return self.s.call('activity', {})
+
+    def test_seat_can_confirm_archived_connected_sale_once(self):
+        self.begin(1)
+        with self.assertRaises(ValueError):self.s.call('confirm_sale',{'call_id':1})
+        self.end('no_answer')
+        with self.assertRaises(ValueError):self.s.call('confirm_sale',{'call_id':1})
+        self.begin(2)
+        self.end('connected')
+        self.assertEqual(self.activity()['stats']['converted'],0)
+        for _ in range(2):self.s.call('confirm_sale',{'call_id':2})
+        self.assertEqual(self.activity()['stats']['converted'],1)
 
     def test_queue_is_not_a_call_and_each_counter_has_its_own_evidence(self):
         self.begin(1)

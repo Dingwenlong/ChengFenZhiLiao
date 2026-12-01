@@ -19,11 +19,13 @@ def _question_for_model(text, name):
 
 
 class AgentWorker:
-    def __init__(self, mode, key=None):
+    def __init__(self, mode, key=None, provider='openai'):
         if mode not in ('fixture', 'live'):
             raise ValueError('无效的 SDK 模型模式。')
+        if provider not in ('ark','openai'):
+            raise ValueError('文字模型服务无效。')
         if mode == 'live' and not (key or '').strip():
-            raise ValueError('请填写 OpenAI API Key，再开启单通自动。')
+            raise ValueError('请在设备设置填写本通文字模型服务的 API Key。')
         worker = Path(os.environ.get('CALL_DESK_SDK_WORKER') or Path(__file__).parent/'electron'/'agents-worker.mjs').resolve()
         node = os.environ.get('CALL_DESK_SDK_NODE') or shutil.which('node')
         if not worker.is_file() or not node:
@@ -34,7 +36,8 @@ class AgentWorker:
         env['ELECTRON_RUN_AS_NODE'] = '1'
         env['OPENAI_AGENTS_DISABLE_TRACING'] = '1'
         if mode == 'live':
-            env['OPENAI_API_KEY'] = key.strip()
+            env['CALL_DESK_MODEL_PROVIDER'] = provider
+            env['ARK_API_KEY' if provider=='ark' else 'OPENAI_API_KEY'] = key.strip()
         self.mode = mode
         self.closed = threading.Event()
         self.responses = queue.Queue()

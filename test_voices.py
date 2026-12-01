@@ -66,6 +66,7 @@ class VoiceTests(unittest.TestCase):
     def test_saved_selection_call_identity_consent_revocation_and_history(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ,{'CALL_DESK_SDK_DEMO':'0','FISH_API_KEY':'','FISH_AUDIO_API_KEY':''}):
             root=Path(folder);svc=Service(root)
+            svc.op_settings(audio_transport='local')
             try:
                 seed_demo(svc);svc.call('select_voice',{'voice_id':'wenchuan'})
                 svc.call('settings',dict(voice_provider='fish',fish_key='test-only'))

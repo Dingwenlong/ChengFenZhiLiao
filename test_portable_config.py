@@ -1,0 +1,68 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import portable_config as pc
+
+
+class PortableSettingsTests(unittest.TestCase):
+    def test_executable_and_source_paths_ignore_cwd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            with patch.object(sys, 'frozen', True, create=True), patch.object(sys, 'executable', str(root/'resources'/'call-engine.exe')):
+                self.assertEqual(pc.config_path(), root/pc.FILENAME)
+        with patch.object(sys, 'frozen', False, create=True):
+            self.assertEqual(pc.config_path(), Path(pc.__file__).resolve().parent/pc.FILENAME)
+
+    def test_template_is_reproducible_without_customer_secrets_or_machine_ids(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'ARK_API_KEY':'not-for-distribution'}):
+            file = Path(directory)/pc.FILENAME
+            self.assertEqual(pc.load(file), {})
+            pc.write_template(file)
+            raw = json.loads(file.read_text(encoding='utf8'))
+            saved = pc.load(file)
+            self.assertTrue(all(raw[k] == '' for k in pc.SECRETS))
+            self.assertFalse(pc.SECRETS.intersection(saved))
+            self.assertNotIn('not-for-distribution', file.read_text(encoding='utf8'))
+            self.assertNotIn('rtc_app_id', saved)
+            self.assertEqual((saved['audio_transport'],saved['inference_provider'],saved['rtc_budget']), ('rtc','ark',10000))
+            self.assertFalse(saved['auto_analyze'])
+            with self.assertRaises(FileExistsError):pc.write_template(file)
+
+    def test_failed_write_preserves_last_working_snapshot_and_cleans_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/pc.FILENAME
+            first = {'caller_name':'预约服务中心','rtc_app_key':'portable-test-only','rtc_budget':0,'auto_analyze':False}
+            pc.save(file, first)
+            with patch('portable_config.os.replace',side_effect=PermissionError):
+                with self.assertRaises(ValueError):pc.save(file, {'ark_key':'next-test-only'})
+            self.assertEqual(pc.load(file),first)
+            self.assertEqual(list(file.parent.iterdir()),[file])
+
+    def test_unknown_keys_invalid_types_invalid_secrets_and_corrupt_files_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/pc.FILENAME
+            for invalid in ({'input_id':3},{'rtc_budget':True},{'caller_name':'x'*61},{'asr_provider':'other'},
+                            {'rtc_app_id':'short'},{'ark_key':'sensitive text'},{'rtc_budget':10001}):
+                with self.subTest(settings=list(invalid)), self.assertRaises(ValueError) as caught:
+                    pc.save(file,invalid)
+                self.assertNotIn('sensitive text',str(caught.exception))
+                self.assertFalse(file.exists())
+            for raw in (b'{"schema_version":2}', b'null', b'{', b'{"ark_key":"private","ark_key":"other"}', b'\xff'):
+                file.write_bytes(raw)
+                with self.assertRaises(ValueError):pc.load(file)
+
+    def test_device_binding_survives_reordering_and_refuses_ambiguous_names(self):
+        saved = pc.device_name(2,[{'id':2,'name':'Virtual Mic · Windows WASAPI'}])
+        changed = [{'id':2,'name':'Other Input · Windows WASAPI'},{'id':12,'name':saved}]
+        self.assertEqual(pc.device_id(saved,changed),12)
+        self.assertIsNone(pc.device_id(saved,changed[:1]))
+        duplicated = [*changed,{'id':14,'name':saved}]
+        self.assertIsNone(pc.device_id(saved,duplicated))
+        with self.assertRaises(ValueError):pc.device_name(12,duplicated)
+        with self.assertRaises(ValueError):pc.device_name(999,changed)
+        self.assertEqual(pc.device_name(None,changed),'')

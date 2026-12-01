@@ -1,0 +1,197 @@
+"""One explicitly started, finite batch of today's already authorized phone tasks."""
+import threading
+import time
+from datetime import date
+
+import unattended_consent
+
+
+class Handset:
+    def __init__(self,watch):
+        self.watch=watch
+        self.stop=threading.Event()
+        self.state='unknown'
+        self.unsafe=False
+        self.transition=False
+        self.detail=''
+        self.can_end=False
+        self.pending=False
+        self.requested_at=0.
+        self.release_on_bind=False
+        self.changed=time.monotonic()
+        self.observed=self.changed
+        self.bound=False
+        self.release_uncertain=False
+        self.automation_interrupted=False
+
+    @property
+    def fresh(self):
+        return time.monotonic()-self.observed<=5
+
+    @property
+    def live(self):
+        return self.state=='active' and not self.review and not self.transition and not self.pending
+
+    @property
+    def review(self):
+        return self.state!='disconnected' and (self.unsafe or not self.fresh or self.release_uncertain)
+
+    @property
+    def ending_or_waiting(self):
+        return not self.review and (self.transition or self.state=='unknown')
+
+    @property
+    def hangup_available(self):
+        return self.can_end and self.state in ('dialing','active') and not (self.pending or self.transition or self.review)
+
+
+class Batch:
+    ring_timeout=45
+    release_timeout=12
+    silence_timeout=45
+    call_timeout=600
+
+    def __init__(self,service,tasks,phone,caller,record,note):
+        self.s,self.tasks,self.phone=service,tasks,phone
+        self.caller,self.record,self.note=caller,record,note
+        self.day=date.today()
+        self.cancel=threading.Event()
+        self.call_id=None
+        self.end_reason=''
+        self.keep_line=False
+        self.last_activity=0.
+        self.status='准备拨号'
+
+    def message(self,text):
+        if self.status!=text:
+            self.status=text
+            self.s.notify('phone_state',text)
+
+    def current(self,cid):
+        return not self.cancel.is_set() and self.s.active==cid and self.s.batch is self
+
+    def run(self):
+        s=self.s
+        try:
+            recognize=unattended_consent.prepare(self.s.voice_id)
+            for index,(qid,contact,number,purpose,revision) in enumerate(self.tasks,1):
+                with s.lock:
+                    if self.cancel.is_set() or s.closed:return
+                    if self.day!=date.today():raise ValueError('排期日期已变更，批次结束。')
+                    self.message(f'第 {index}/{len(self.tasks)} 项 · 核对手机和任务')
+                    rows=[r for r in s.db.queue() if r['id']==qid and r['status']=='queued']
+                    if not rows:continue
+                    row=rows[0]
+                    if (row['contact_id'],row['phone'],row['purpose'])!=(contact,number,purpose):continue
+                    if purpose=='product' and not s.catalog.options(contact):continue
+                    if purpose=='notice' and s.op_preview_notice(qid)['revision']!=revision:continue
+                    self.end_reason=''
+                    self.keep_line=False
+                    self.call_id=s._start_call(qid,'adb',purpose=='notice',revision,self.phone[1],
+                                               expected_target=(contact,number,purpose))['call_id']
+                    self.message(f'第 {index}/{len(self.tasks)} 项 · 等待手机接通')
+                self.one_call(self.call_id,recognize)
+                if self.cancel.wait(.5):return
+            with s.lock:self.message('本批名单已处理完毕')
+        except Exception as exc:
+            with s.lock:
+                if self.cancel.is_set():return
+                s.op_bot_stop()
+                try:s.op_record_stop()
+                except Exception:pass
+                # Never advance after an uncertain dispatch or radio state.
+                if self.call_id and s.active==self.call_id and not self.keep_line and s.handset and s.handset.hangup_available:
+                    try:s._hangup(self.call_id)
+                    except (ValueError,RuntimeError):pass
+                self.message('批次已暂停：'+(str(exc) if isinstance(exc,(ValueError,RuntimeError)) else '设备或任务处理失败，请核对当前电话。'))
+        finally:
+            with s.lock:
+                if s.batch is self:
+                    s.batch_status=self.status;s.batch=None
+                    s.notify('phone_state',self.status)
+
+    def one_call(self,cid,recognize):
+        s=self.s;started=time.monotonic();phase='dial';deadline=started+self.ring_timeout
+        result=None
+        while not self.cancel.wait(.2):
+            with s.lock:
+                if not self.current(cid):return
+                h=s.handset
+                if not h:raise ValueError('手机观察已失效，请核对当前通话。')
+                if h.state=='disconnected':
+                    c=s._current()
+                    outcome=result or ('connected' if c['connected_at'] else 'interrupted')
+                    if outcome=='no_answer' and c['connected_at']:outcome='connected'
+                    s.op_finish(outcome,converted=False)
+                    self.call_id=None
+                    return
+                if h.review or h.automation_interrupted:
+                    self.keep_line=True
+                    raise ValueError('手机状态监测已中断，请在手机上核对当前通话。')
+                now=time.monotonic()
+                if h.transition:
+                    if now-h.changed>8:raise ValueError('手机释放状态未确认。')
+                    continue
+                if phase=='release':
+                    if now>=deadline:raise ValueError('手机未确认断开，已停止拨打后续任务。')
+                    continue
+                if phase=='dial':
+                    if h.live:
+                        phase='consent'
+                    elif now>=deadline:
+                        if not h.hangup_available:raise ValueError('未取得可核对的手机呼叫状态。')
+                        if not s._hangup(cid,expected_state='dialing'):continue
+                        result='no_answer';phase='release';deadline=now+self.release_timeout
+                        self.message('等待手机确认未接听呼叫已断开')
+                    continue
+                if phase=='talk':
+                    if s.voice_phase=='handoff' and not self.end_reason:
+                        raise ValueError('AI 已请求人工接手，线路已保留。' if self.keep_line else 'AI 会话异常，请核对本通记录。')
+                    if s.voice_phase=='handoff' or self.end_reason=='客户撤回本通同意。' or now-started>=self.call_timeout or (
+                            s.voice_phase=='listening' and now-self.last_activity>=self.silence_timeout):
+                        result=s.disposition or 'connected'
+                        s.db.log('call',self.end_reason or '无人值守：到达静默或单通时限。',cid)
+                        s._hangup(cid);phase='release';deadline=now+self.release_timeout
+                        self.message('已请求挂断，等待手机释放线路')
+                    continue
+                c=s._current()
+                if not h.live:raise ValueError('本通已不处于可交流状态。')
+                cfg=dict(s.config);voice=s.voice_id
+                external=[]
+                if c['audio_transport']=='rtc':external.append('双方语音通过火山实时音频传输')
+                if c['purpose']=='product':
+                    model='火山方舟' if c['inference_provider']=='ark' else 'OpenAI'
+                    external.append('必要问题文字和产品目录由'+model+'处理')
+                if c['voice_provider']=='fish':external.append('需要播报的文字由 Fish Audio 合成')
+                if cfg['asr_provider']=='dashscope':external.append('您的来话由北京百炼识别')
+                if self.record:external.append('本次通话会录音')
+                if self.record and cfg['auto_analyze']:
+                    external.append('录音由北京百炼转写，转写文字由'+('火山方舟' if c['inference_provider']=='ark' else '北京百炼')+'分析')
+                purpose='向您介绍产品' if c['purpose']=='product' else '向您传达您已同意接收的通知'
+                disclosure='。'.join(external)
+                prompt=f'您好，我是{self.caller}的人工智能语音助手，本次来电是为了{purpose}。{disclosure}。{self.note}请完整说出您是否接受上述安排。'
+                self.message('已接通 · 正在本机征询本次通话同意')
+            def allowed():
+                with s.lock:
+                    return (self.current(cid) and s.handset is h and h.live and not h.automation_interrupted
+                            and not h.pending and s.db.may_ask_consent(cid))
+            decision,quote=unattended_consent.ask_consent(cfg,voice,prompt,allowed,recognize)
+            with s.lock:
+                if not self.current(cid):return
+                if h.state=='disconnected' or h.transition:continue
+                if not allowed():raise ValueError('授权询问期间，通话状态或联系许可发生变化。')
+                if decision!='yes':
+                    if decision=='opt_out':
+                        s.db.set_permission(c['contact_id'],'blocked','本通客户明确要求停止联系');s.disposition='declined'
+                    result=s.disposition or 'connected'
+                    s.db.log('permission','本通未获明确授权，结束呼叫。',cid)
+                    s._hangup(cid);phase='release';deadline=time.monotonic()+self.release_timeout
+                    continue
+                s._grant_consent(sdk_authorized=c['purpose']=='product',fish_authorized=c['voice_provider']=='fish',
+                    sdk_provider=c['inference_provider'],rtc_authorized=c['audio_transport']=='rtc',
+                    ark_analysis_authorized=self.record and cfg['auto_analyze'] and c['inference_provider']=='ark',
+                    verbal=(prompt,quote,self.record,self.record and cfg['auto_analyze']))
+                if self.record:s.op_record_start()
+                s.op_bot_start('notice' if c['purpose']=='notice' else 'sdk')
+                self.last_activity=time.monotonic()
+                phase='talk';self.message('已获口头同意 · AI 正在通话')

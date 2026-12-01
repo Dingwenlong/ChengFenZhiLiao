@@ -1,8 +1,10 @@
 import React, {useEffect, useRef, useState} from 'react';
-import {Check, ChevronDown, Circle, FileText, Hand, Headphones, Inbox, MessageCircle, Phone, PhoneOutgoing, Volume2, X} from 'lucide-react';
+import {Check, ChevronDown, Circle, FileText, Hand, Headphones, Inbox, MessageCircle, Phone, PhoneOutgoing, Play, Square, Volume2, X} from 'lucide-react';
+import {Btn,mask,request,readError} from './shared';
 import VoicePicker,{portrait} from './voice-picker';
 import './live-home.css';
 import SdkDialogue from './sdk-dialogue';
+import {phoneAttention} from './call-controls';
 
 const poses = {
   idle:      {label:'待机', image:'idle', icon:Circle, motion:'breathe'},
@@ -25,7 +27,8 @@ const clockLabel = d=> {const t=new Date(d);return Number.isNaN(t.getTime())?'':
 function ActivityFigure({s,controls,refresh}) {
   const runtime=s.runtime, selected=s.active?.voice_id||s.voice_id;
   const voice=s.voices.find(v=>v.id===selected);
-  const phase=poses[runtime?.phase]?runtime.phase:'idle';
+  const attention=phoneAttention(s.active);
+  const phase=attention?.phase||(poses[runtime?.phase]?runtime.phase:'idle');
   const [menu,setMenu]=useState(false),[preview,setPreview]=useState(null);
   const menuRef=useRef(null), trigger=useRef(null);
   useEffect(()=>{setPreview(null);setMenu(false)},[phase,runtime?.call_id]);
@@ -38,7 +41,7 @@ function ActivityFigure({s,controls,refresh}) {
     return()=>{document.removeEventListener('pointerdown',dismiss);document.removeEventListener('keydown',esc)};
   },[menu]);
   const pose=poses[preview||phase];const Icon=pose.icon;
-  const actual=runtime?.label||poses[phase].label;
+  const actual=attention?.label||runtime?.label||poses[phase].label;
   return <aside className="human-panel" aria-label="数字人状态" data-phase={phase} data-pose={preview||phase}>
     <div className="human-head"><VoicePicker roster={s.voices} selected={selected} provider={s.settings.voice_provider} locked={Boolean(s.active)} refresh={refresh}/>
       {phase==='idle'&&<div className="pose-control" ref={menuRef}>
@@ -62,21 +65,64 @@ function Metrics({stats}){
   })}</dl>;
 }
 
-function EventLog({logs}){
+function BatchControl({s,dialog,act,refresh,notify}){
+  const running=Boolean(s.unattended?.enabled);
+  const [stopping,setStopping]=useState(false);
+  const stopLock=useRef(false);
+  function start(){
+    act(async()=>{
+      const current=await refresh();
+      if(current.unattended?.enabled||current.active)throw Error('请先处理当前通话。');
+      const rows=current.queue.filter(row=>row.status==='queued');
+      if(!rows.length)throw Error('今日没有待拨任务。请先在客户资料中安排排期。');
+      const notices=rows.filter(row=>row.purpose==='notice').length;
+      const names=new Map(current.notices.filter(row=>row.effective_status==='有效').map(row=>[row.code,row.name]));
+      dialog({
+        needsIdle:true,title:'开始无人值守',confirm:'开始拨打',
+        hint:<>
+          今日待拨含 {rows.length-notices} 项产品推荐、{notices} 项客户通知。工作台逐通拨打符合条件的号码，接通后先说明来电身份并征询本通授权。成交仍由坐席核实。
+          <span className="batch-preview" role="list" tabIndex={0} aria-label="本批待拨任务">
+            {rows.map(row=><span role="listitem" key={row.id}><b>{[row.name,mask(row.phone)].filter(Boolean).join(' ')}</b><span>{row.purpose==='notice'?[names.get(row.notice_code)||row.notice_code,row.case_ref].filter(Boolean).join(' · '):'产品推荐'}</span></span>)}
+          </span>
+        </>,
+        fields:[
+          {key:'caller_name',label:'来电单位或服务名称',required:true,initial:current.settings.caller_name||''},
+          ...(notices?[{key:'notice_scope_checked',type:'checkbox',label:'已逐项核实现有联系许可涵盖本批客户通知',note:'仅勾选后才拨打本批通知任务。'}]:[]),
+          {key:'record_calls',type:'checkbox',label:'在客户同意后录音'},
+          {key:'consent_note',label:'录音补充告知（可选）',note:'可填写真实的资料保存期限等内容，系统会在询问授权时播报。',when:v=>v.record_calls},
+        ],
+        submit:v=>request('unattended_start',{caller_name:v.caller_name.trim(),notice_scope_checked:!!v.notice_scope_checked,record_calls:!!v.record_calls,consent_note:v.record_calls?(v.consent_note||'').trim():''}),
+      });
+    });
+  }
+  async function stop(){
+    if(stopLock.current)return;
+    stopLock.current=true;setStopping(true);
+    try{await request('unattended_stop');await refresh();}
+    catch(e){notify(readError(e),true);}
+    finally{stopLock.current=false;setStopping(false);}
+  }
+  return <Btn kind={running?'primary':'plain'} icon={running?Square:Play} disabled={stopping||(!running&&Boolean(s.active))}
+    onClick={running?stop:start}>{stopping?'正在停止…':running?'停止无人值守':'开始无人值守'}</Btn>;
+}
+
+function EventLog({logs,control,operatorStatus}){
   const [filter,setFilter]=useState('all');
   const list=filter==='all'?logs:logs.filter(r=>r.call_id);
-  return <section className="live-journal" aria-labelledby="journal-title"><div className="journal-head"><h2 id="journal-title">运行日志</h2><select aria-label="筛选运行日志" value={filter} onChange={e=>setFilter(e.target.value)}><option value="all">全部事件</option><option value="calls">通话事件</option></select></div>
+  return <section className="live-journal" aria-labelledby="journal-title"><div className="journal-head"><h2 id="journal-title">运行日志</h2><div className="journal-tools"><select aria-label="筛选运行日志" value={filter} onChange={e=>setFilter(e.target.value)}><option value="all">全部事件</option><option value="calls">通话事件</option></select>{control}</div></div>
+    {operatorStatus&&<p className="operator-status" role="status">{operatorStatus}</p>}
     <div className="journal-scroll" tabIndex={0} aria-label="今日运行日志">{list.length?<ol>{list.map((r,i)=><li key={r.id} className={i===0?'recent':''}><time dateTime={r.at}>{clockLabel(r.at)}</time><i aria-hidden="true"/><p>{r.message}{r.call_id!=null&&<span>通话 #{r.call_id}</span>}</p></li>)}</ol>:<div className="journal-empty"><Inbox size={22} strokeWidth={1.5}/><span>{filter==='all'?'今天还没有运行记录':'今天还没有通话事件'}</span></div>}</div>
   </section>;
 }
 
-export default function LiveHome({s,controls,refresh}){
+export default function LiveHome({s,controls,refresh,act,dialog,notify}){
   return (
     <main className="live-home" aria-labelledby="nav-live">
       <section className="live-left">
         <Metrics stats={s.stats}/>
         <SdkDialogue s={s} refresh={refresh}/>
-        <EventLog logs={s.logs || []}/>
+        <EventLog logs={s.logs || []} operatorStatus={s.sdk_demo_enabled?'':s.unattended?.status}
+          control={!s.sdk_demo_enabled&&<BatchControl {...{s,act,dialog,refresh,notify}}/>}/>
       </section>
       <ActivityFigure s={s} controls={controls} refresh={refresh}/>
     </main>

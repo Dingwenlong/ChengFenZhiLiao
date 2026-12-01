@@ -78,6 +78,7 @@ class SdkCallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             awake=threading.Event();voice=SyntheticDevice(); spoken=[]
             svc=Service(Path(tmp));self.assertIsNone(svc.demo_model)
+            svc.op_settings(audio_transport='local',inference_provider='openai')
             def seen(event,msg):
                 if event=='activity' and svc.call('activity',{})['runtime']['phase']=='listening':awake.set()
             svc.notify=seen

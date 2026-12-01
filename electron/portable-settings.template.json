@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "caller_name": "",
+  "audio_transport": "rtc",
+  "rtc_app_id": "",
+  "rtc_app_key": "",
+  "rtc_budget": 10000,
+  "inference_provider": "ark",
+  "ark_key": "",
+  "openai_key": "",
+  "key": "",
+  "workspace_id": "",
+  "fish_key": "",
+  "asr_provider": "local",
+  "voice_provider": "local",
+  "voice_id": "qinghe",
+  "input_device": "",
+  "output_device": "",
+  "caller_device": "",
+  "agent_device": "",
+  "auto_analyze": false
+}

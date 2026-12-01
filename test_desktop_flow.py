@@ -53,7 +53,7 @@ class DesktopFlow(unittest.TestCase):
                         root.update();time.sleep(.03)
                     self.assertFalse(app.cloud_busy)
                     asr.assert_called_once_with(audio,'offline-test','fixture-space')
-                    model.assert_called_once_with(text,'offline-test','fixture-space')
+                    model.assert_called_once_with(text,'offline-test','fixture-space',purpose='product')
                 app.ht.selection_set(str(call));app.show_detail()
                 self.assertIn('请发产品资料。',app.detail.get('1.0','end'))
                 self.assertEqual(app.db.get_call(call)['analysis'],facts)

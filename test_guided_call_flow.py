@@ -1,5 +1,6 @@
 """Exercise the actual voice worker and database. Replace only the audio peripherals and cloud ASR."""
 import csv
+import os
 import tempfile
 import threading
 import unittest
@@ -9,7 +10,8 @@ from unittest.mock import patch
 
 from catalog import PRODUCT_HEADERS
 from electron_service import Service
-from guided_voice import ASR_RATE, FRAME_MS
+from guided_voice import ASR_RATE, FRAME_MS, synthesize as windows_speech
+from voices import model_dir
 
 
 class SyntheticDevice:
@@ -59,6 +61,7 @@ class GuidedCallFlow(unittest.TestCase):
         self.pcm = []
         self.audio = SyntheticDevice()
         self.service = Service(Path(folder.name), self.notified)
+        self.service.op_settings(audio_transport='local')
         self.addCleanup(self.service.op_shutdown, True)
         self.addCleanup(self._stop_worker)
         customer = Path(folder.name) / 'contacts.csv'
@@ -97,6 +100,31 @@ class GuidedCallFlow(unittest.TestCase):
 
     def connected(self):
         for op in ('mark_dialed','mark_connected','consent'): self.service.call(op,{})
+
+    @unittest.skipUnless(os.name=='nt' and (model_dir()/'asr'/'model.int8.onnx').is_file(),
+                         '需要随发行包提供的普通话识别模型和 Windows 语音')
+    def test_local_phone_audio_question_selects_approved_price(self):
+        try:
+            customer_audio=windows_speech('这个多少钱？',ASR_RATE)
+        except RuntimeError as exc:
+            if '没有可用的中文' in str(exc):self.skipTest(str(exc))
+            raise
+        self.service.call('settings',{'key':'','asr_provider':'local'})
+        self.connected()
+        with patch('guided_voice._sound',return_value=self.audio),patch('guided_voice._complete') as cloud:
+            self.service.call('bot_start',{})
+            self.assertTrue(self.listening.wait(10));self.listening.clear()
+            samples=ASR_RATE*FRAME_MS//1000
+            pcm=bytes(samples*2*6)+customer_audio+bytes(ASR_RATE*2)
+            for pos in range(0,len(pcm),samples*2):
+                self.audio.callback(pcm[pos:pos+samples*2].ljust(samples*2,b'\0'),samples,None,None)
+            self.assertTrue(self.listening.wait(12))
+            cloud.assert_not_called()
+            self.assertEqual(len(self.audio.playbacks),2)
+            self.assertTrue(any(self.audio.playbacks[-1]))
+            audit=self.service.op_call_detail(self.call_id)['audit']
+            self.assertEqual(audit[-1]['answer'],self.price)
+            self.assertEqual(audit[-1]['version'],2)
 
     def test_audio_question_to_price_to_one_sale(self):
         self.assertEqual(self.service.call('activity',{})['stats']['total'],0)
@@ -139,9 +167,10 @@ class GuidedCallFlow(unittest.TestCase):
         from sdk_client import AgentWorker
 
         self.service.call('mark_connected', {})
-        self.service.call('consent', {'sdk_authorized': True})
+        self.service.call('consent', {'sdk_authorized': True,'sdk_provider':'ark'})
         turns = iter(('多少钱？', '我要找人工。'))
-        def local_model_for_test(mode, _credential):
+        def local_model_for_test(mode, _credential,provider):
+            self.assertEqual(provider,'ark')
             self.assertEqual(mode, 'live')
             return AgentWorker('fixture')
 

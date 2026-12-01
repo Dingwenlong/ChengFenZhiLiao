@@ -12,6 +12,34 @@ const turn=(question,more={})=>({id:'case',mode:'fixture',question,activeProduct
 const pick=(index)=>functionCall('select_faq',{index},{callId:`test_${index}`});
 const force=(question,items)=>routeTurn(turn(question),{testModel:new ScriptedModel([items])});
 
+test('Ark sends the pinned DeepSeek reasoning model to the Beijing standard Chat API and validates its tool result',async t=>{
+  const before={provider:process.env.CALL_DESK_MODEL_PROVIDER,key:process.env.ARK_API_KEY};
+  process.env.CALL_DESK_MODEL_PROVIDER='ark';process.env.ARK_API_KEY='unit-test-only';
+  t.after(()=>{
+    for(const [key,v] of [['CALL_DESK_MODEL_PROVIDER',before.provider],['ARK_API_KEY',before.key]]){
+      if(v===undefined)delete process.env[key];else process.env[key]=v;
+    }
+  });
+  let multiple=false,requests=0;
+  t.mock.method(globalThis,'fetch',async (input,init)=>{
+    const req=new Request(input,init),body=await req.json();requests++;
+    assert.equal(req.url,'https://ark.cn-beijing.volces.com/api/v3/chat/completions');
+    assert.equal(req.headers.get('authorization'),'Bearer unit-test-only');
+    assert.equal(body.model,'deepseek-v4-1-flash-261017');
+    assert.equal(body.thinking.type,'enabled');assert.equal(body.reasoning_effort,'low');assert.equal(body.tool_choice,'auto');
+    assert.deepEqual(body.tools.map(t=>t.function.name).sort(),['clarify','handoff','record_needs','select_faq']);
+    const selected=id=>({id,type:'function',function:{name:'select_faq',arguments:'{"index":1}'}});
+    return Response.json({object:'chat.completion',id:'verified',created:1,model:body.model,
+      choices:[{index:0,finish_reason:'tool_calls',message:{role:'assistant',content:null,
+        tool_calls:multiple?[selected('a'),selected('b')]:[selected('a')]}}],
+      usage:{prompt_tokens:8,completion_tokens:4,total_tokens:12}});
+  });
+  const response=await routeTurn(turn('多少钱？',{mode:'live'}));
+  assert.equal(response.decision.kind,'select');assert.equal(response.decision.version,2);
+  multiple=true;assert.equal((await routeTurn(turn('多少钱？',{mode:'live'}))).decision.kind,'handoff');
+  assert.equal(requests,2);
+});
+
 test('real Runner calls a tool to match a new need then lookup the selected product’s current row',async()=>{
   const preference=await routeTurn(turn('我更看重长续航'));
   assert.deepEqual(preference.decision,{kind:'need',needs:['长续航']});

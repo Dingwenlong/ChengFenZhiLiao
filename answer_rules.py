@@ -108,7 +108,7 @@ def _decline_kind(phrase):
             break
     if end in _PERMANENT:
         return 'opt_out'
-    if end in _STOP_NOW or _PAUSE_HINT.search(phrase):
+    if end in _STOP_NOW or re.fullmatch(r'(?:好的|谢谢(?:您|你)?)[，, ]*再见',end) or _PAUSE_HINT.search(phrase):
         return 'stop'
     return None
 

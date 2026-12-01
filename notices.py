@@ -218,7 +218,8 @@ class NoticeDialogue:
 
     def _current(self,db):
         call=db.execute("""SELECT 1 FROM calls a JOIN contacts c ON c.id=a.contact_id WHERE a.id=? AND a.outcome='active'
-            AND a.recording_consent=1 AND a.seat_confirmed_connection_at IS NOT NULL AND c.permission='allowed' AND trim(c.evidence)<>''""",(self.call['id'],)).fetchone()
+            AND a.recording_consent=1 AND a.phone_ended_at IS NULL AND COALESCE(a.seat_confirmed_connection_at,a.phone_connected_at) IS NOT NULL
+            AND c.permission='allowed' AND trim(c.evidence)<>''""",(self.call['id'],)).fetchone()
         if not call:return False
         try:return signature(task_preview(db,self.call['queue_id']))==self.fingerprint
         except ValueError:return False

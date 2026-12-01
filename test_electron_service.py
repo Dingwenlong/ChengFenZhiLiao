@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import android_phone
 from catalog import PRODUCT_HEADERS
 from electron_service import Service
 
@@ -41,6 +42,37 @@ class ElectronServiceTests(unittest.TestCase):
             db.call('profile',{'contact_id':i,'tags':[tag],'source':'测试记录','preferred':''})
         self.assertEqual(db.call('make_queue',{}),2)
 
+    def test_adb_uses_configured_sdk_and_pins_the_selected_device(self):
+        tools_dir=self.root/'sdk'/'platform-tools'
+        tools_dir.mkdir(parents=True)
+        adb=tools_dir/('adb.exe' if os.name=='nt' else 'adb')
+        adb.touch()
+        with patch.dict(os.environ,{'ANDROID_HOME':str(tools_dir.parent)}), patch('android_phone.shutil.which',return_value=None):
+            self.assertEqual(android_phone.adb_executable(),str(adb))
+            with patch('android_phone._run',side_effect=['List of devices attached\npaired-target\tdevice\n','Starting activity']) as run:
+                phone=android_phone.connected_phone()
+                self.assertEqual(android_phone.dial(phone,'19200000001'),'paired-target')
+                self.assertEqual(run.call_args.args,(str(adb),'-s','paired-target','shell','am','start','-a','android.intent.action.CALL','-d','tel:19200000001'))
+            with patch('android_phone._run',return_value='List of devices attached\nother-device\tdevice\n') as run:
+                with self.assertRaisesRegex(ValueError,'同一部'):android_phone.hang_up('paired-target')
+                run.assert_called_once_with(str(adb),'devices')
+
+    def test_adb_before_dispatch_preserves_queue_and_after_dispatch_requires_review(self):
+        self.s.op_settings(audio_transport='local')
+        self.populated()
+        q=self.s.db.queue()[0]['id']
+        with patch('android_phone.adb_executable',return_value='adb'),patch('android_phone._run',return_value='List of devices attached\n'):
+            with self.assertRaisesRegex(ValueError,'未连接'):self.s.op_start_call(q,'adb')
+        self.assertIsNone(self.s.active)
+        self.assertEqual(self.s.db.queue()[0]['status'],'queued')
+        self.assertEqual(self.s.op_snapshot()['calls'],[])
+        with patch('android_phone.connected_phone',return_value=('adb','test-device')),patch('android_phone.dial',side_effect=RuntimeError('操作未获确认')) as dial:
+            with self.assertRaisesRegex(RuntimeError,'未获确认'):self.s.op_start_call(q,'adb')
+            with self.assertRaisesRegex(ValueError,'进行中'):self.s.op_start_call(q,'adb')
+            dial.assert_called_once()
+        self.assertIsNotNone(self.s.active)
+        self.assertEqual(self.s.op_activity()['stats']['total'],0)
+
     def test_qualified_previews_and_current_version(self):
         self.populated()
         details=self.s.call('product_detail',{'product_id':'TESTA','version':1})
@@ -63,6 +95,7 @@ class ElectronServiceTests(unittest.TestCase):
         self.assertIsNone(self.s.call('preview',{'contact_id':1})['plan']['row'])
 
     def test_cloud_queue_and_playback_path(self):
+        self.s.op_settings(inference_provider='openai',audio_transport='local')
         self.populated();ident=self.s.call('start_call',{'queue_id':1})['call_id'];self.s.call('consent',{})
         audio=self.s.record_dir/'fixture.wav';audio.write_bytes(b'test');self.s.db.attach_recording(ident,audio)
         self.assertEqual(self.s.call('playback',{'call_id':ident}),str(audio))

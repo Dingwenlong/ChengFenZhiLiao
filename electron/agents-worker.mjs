@@ -111,14 +111,22 @@ export async function routeTurn(payload, {testModel}={}) {
   if (input.length>45000) return local(handoff('catalog_limit'));
 
   const records=[];
-  const model=testModel|| (turn.mode==='fixture'?fixtureModel(turn):(process.env.OPENAI_AGENT_MODEL||'gpt-4.1-mini'));
-  if (typeof model==='string'&&!process.env.OPENAI_API_KEY?.trim())throw new Error('missing_key');
-  const provider=typeof model==='string'?new OpenAIProvider({apiKey:process.env.OPENAI_API_KEY,baseURL:'https://api.openai.com/v1',useResponses:true}):undefined;
-  const agent=new Agent({name:'Product consultation router',instructions,model,tools:catalogTools(turn,records),
-    toolUseBehavior:'stop_on_first_tool',modelSettings:{toolChoice:'required',parallelToolCalls:false,store:false}});
+  const ark=turn.mode==='live' && process.env.CALL_DESK_MODEL_PROVIDER==='ark';
+  const liveModel=ark?'deepseek-v4-1-flash-261017':(process.env.OPENAI_AGENT_MODEL||'gpt-4.1-mini');
+  const model=testModel||(turn.mode==='fixture'?fixtureModel(turn):liveModel);
+  const apiKey=ark?process.env.ARK_API_KEY:process.env.OPENAI_API_KEY;
+  if (typeof model==='string'&&!apiKey?.trim())throw new Error('missing_key');
+  const provider=typeof model==='string'?new OpenAIProvider({apiKey,
+    baseURL:ark?'https://ark.cn-beijing.volces.com/api/v3':'https://api.openai.com/v1',useResponses:!ark}):undefined;
+  // Ark thinking mode supports auto tool choice. The executed-tool check below
+  // still requires exactly one locally verified decision before any reply is used.
+  const routingModel=ark&&typeof model==='string'?await provider.getModel(model):model;
+  const agent=new Agent({name:'Product consultation router',instructions,model:routingModel,tools:catalogTools(turn,records),
+    toolUseBehavior:'stop_on_first_tool',modelSettings:ark?{toolChoice:'auto',providerData:{thinking:{type:'enabled'},reasoning_effort:'low'}}
+      :{toolChoice:'required',parallelToolCalls:false,store:false}});
   const runner=new Runner({modelProvider:provider,tracingDisabled:true,traceIncludeSensitiveData:false});
   try {
-    const result=await runner.run(agent,input,{maxTurns:1,signal:AbortSignal.timeout(14000)});
+    const result=await runner.run(agent,input,{maxTurns:1,signal:AbortSignal.timeout(ark?30000:14000)});
     const called=result.newItems.filter(i=>i.type==='tool_call_item');
     const outputs=result.newItems.filter(i=>i.type==='tool_call_output_item');
     if(records.length!==1||called.length!==1||outputs.length!==1||called[0].rawItem?.name!==records[0].name)

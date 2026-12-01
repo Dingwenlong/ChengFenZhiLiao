@@ -25,6 +25,8 @@ Thumbs.db
 # Credentials, customer imports, recordings and local call history
 .env
 .env.*
+成分知了配置.json
+.成分知了配置.json.*.tmp
 *.pem
 *.key
 CustomerCallDesk/

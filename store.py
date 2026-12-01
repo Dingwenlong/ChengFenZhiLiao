@@ -111,9 +111,22 @@ class Store:
                 db.execute('ALTER TABLE calls ADD COLUMN seat_confirmed_connection_at TEXT')
             if 'purpose' not in columns:
                 db.execute("ALTER TABLE calls ADD COLUMN purpose TEXT NOT NULL DEFAULT 'product'")
-            for column in ('voice_id','voice_provider','voice_reference','fish_consent_at'):
+            for column in ('automated_record','automated_post'):
+                if column not in columns:db.execute(f'ALTER TABLE calls ADD COLUMN {column} INTEGER')
+            for column in ('voice_id','voice_provider','voice_reference','fish_consent_at','rtc_consent_at','ark_analysis_consent_at',
+                           'phone_connected_at','phone_ended_at','phone_disconnect_cause','automated_consent_quote','automated_consent_prompt'):
                 if column not in columns:
                     db.execute(f'ALTER TABLE calls ADD COLUMN {column} TEXT')
+            if 'inference_provider' not in columns:
+                db.execute("ALTER TABLE calls ADD COLUMN inference_provider TEXT NOT NULL DEFAULT 'openai'")
+            if 'audio_transport' not in columns:
+                db.execute("ALTER TABLE calls ADD COLUMN audio_transport TEXT NOT NULL DEFAULT 'local'")
+            db.execute('''CREATE TABLE IF NOT EXISTS connection_defaults(
+                id INTEGER PRIMARY KEY CHECK(id=1), inference_provider TEXT NOT NULL, audio_transport TEXT NOT NULL,
+                rtc_app_id TEXT NOT NULL, rtc_budget INTEGER NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS rtc_usage(
+                app_id TEXT NOT NULL, month TEXT NOT NULL, minutes INTEGER NOT NULL,
+                PRIMARY KEY(app_id,month))''')
             db.execute('''CREATE TABLE IF NOT EXISTS voice_defaults(
                 id INTEGER PRIMARY KEY CHECK(id=1), voice_id TEXT NOT NULL, provider TEXT NOT NULL)''')
             db.execute("CREATE INDEX IF NOT EXISTS calls_dialed_at ON calls(dialed_at)")
@@ -302,17 +315,22 @@ class Store:
             """, (_today(),))
             return [dict(r) for r in rows]
 
-    def start_call(self, queue_id, *, scope_checked=False, revision=None, voice=(None,None,None)):
+    def start_call(self, queue_id, *, scope_checked=False, revision=None, voice=(None,None,None),
+                   inference_provider='openai', audio_transport='local',expected_number=None,expected_target=None,cancellation=None):
         with self._db(write=True) as db:
             if db.execute("SELECT 1 FROM calls WHERE outcome='active'").fetchone():
                 raise ValueError("已有进行中的通话，请先登记结果。")
             q = db.execute("""
-                SELECT q.contact_id,q.purpose FROM daily_queue q JOIN contacts c ON c.id=q.contact_id
+                SELECT q.contact_id,q.purpose,c.phone FROM daily_queue q JOIN contacts c ON c.id=q.contact_id
                 WHERE q.id=? AND q.day=? AND q.status='queued' AND c.permission='allowed'
                     AND trim(c.evidence)<>'' AND (q.purpose='notice' OR NOT EXISTS (SELECT 1 FROM calls a WHERE a.contact_id=c.id AND a.purpose='product'))
             """,(queue_id,_today())).fetchone()
             if not q:
                 raise ValueError("该任务已处理、已到期或客户尚未同意营销电话。")
+            if expected_number is not None and q['phone']!=expected_number:
+                raise ValueError('任务号码已变化，请重新核对。')
+            if expected_target and (q['contact_id'],q['phone'],q['purpose'])!=expected_target:
+                raise ValueError('本批任务对象发生变化，请重新审阅名单。')
             at=_now()
             if q['purpose']=='notice':
                 if scope_checked is not True:raise ValueError('请先核实现有许可覆盖该通知事项。')
@@ -320,14 +338,16 @@ class Store:
                 notice=task_preview(db,queue_id)
                 if revision is not None and signature(notice)!=revision:
                     raise ValueError('通知或客户字段已经更新，请重新核对拨前预览。')
-            call_id = db.execute('''INSERT INTO calls(queue_id,contact_id,started_at,purpose,voice_id,voice_provider,voice_reference)
-                                 VALUES(?,?,?,?,?,?,?)''',(queue_id,q['contact_id'],at,q['purpose'],*voice)).lastrowid
+            call_id = db.execute('''INSERT INTO calls(queue_id,contact_id,started_at,purpose,voice_id,voice_provider,voice_reference,inference_provider,audio_transport)
+                                 VALUES(?,?,?,?,?,?,?,?,?)''',(queue_id,q['contact_id'],at,q['purpose'],*voice,inference_provider,audio_transport)).lastrowid
             if q['purpose']=='notice':
                 db.execute('''INSERT INTO notice_receipts(call_id,code,version,name,source,body,faqs,signature,scope_checked_at)
                     VALUES(?,?,?,?,?,?,?,?,?)''',(call_id,notice['code'],notice['version'],notice['name'],notice['source'],
                     notice['body'],dump(notice['faqs']),signature(notice),at))
             db.execute("UPDATE daily_queue SET status='active' WHERE id=?", (queue_id,))
             self._log(db,"call","开始准备本次联系。",call_id,q["contact_id"])
+            if expected_target:self._log(db,'call','按坐席启动的无人值守批次拨打。',call_id,q['contact_id'])
+            if cancellation is not None and cancellation.is_set():raise ValueError('无人值守已停止。')
             return call_id
 
     @classmethod
@@ -347,6 +367,17 @@ class Store:
             self._mark(db,call,connected)
             if connected:
                 db.execute('UPDATE calls SET seat_confirmed_connection_at=COALESCE(seat_confirmed_connection_at,?) WHERE id=?',(_now(),call_id))
+
+    def mark_phone(self,call_id,state,cause=''):
+        with self._db(write=True) as db:
+            call=db.execute("SELECT * FROM calls WHERE id=? AND outcome='active' AND phone_ended_at IS NULL",(call_id,)).fetchone()
+            if not call:return
+            if state in ('dialing','ringing','active'):
+                self._mark(db,call,state=='active')
+                if state=='active':
+                    db.execute('UPDATE calls SET phone_connected_at=COALESCE(phone_connected_at,?) WHERE id=?',(_now(),call_id))
+            elif state=='disconnected':
+                db.execute('UPDATE calls SET phone_ended_at=?,phone_disconnect_cause=? WHERE id=?',(_now(),cause,call_id))
 
     @staticmethod
     def check_result(call, outcome, converted=False, connected=None):
@@ -380,6 +411,15 @@ class Store:
     def _record_notice_result(db, call_id, action, quote, follow_up):
         db.execute('''UPDATE notice_receipts SET confirmed_at=?,confirmed_quote=?,follow_up=? WHERE call_id=?''',
                    (_now() if action=='confirm' else None,quote if action=='confirm' else '',int(follow_up),call_id))
+
+    def confirm_sale(self,call_id):
+        with self._db(write=True) as db:
+            call=db.execute("""SELECT contact_id,converted FROM calls WHERE id=? AND purpose='product'
+                               AND connected_at IS NOT NULL AND ended_at IS NOT NULL AND outcome<>'active'""",(call_id,)).fetchone()
+            if not call:raise ValueError('请选择已接通且已结束的产品推荐记录。')
+            if not call['converted']:
+                db.execute('UPDATE calls SET converted=1 WHERE id=?',(call_id,))
+                self._log(db,'sale','坐席已在通话记录中核实成交。',call_id,call['contact_id'])
 
     def review_notice(self,call_id,notice_result):
         with self._db(write=True) as db:
@@ -441,14 +481,34 @@ class Store:
     def can_stream(self,call_id,contact_id):
         with self._db() as db:
             return db.execute('''SELECT 1 FROM calls a JOIN contacts c ON c.id=a.contact_id
-                WHERE a.id=? AND c.id=? AND a.outcome='active' AND a.recording_consent=1
+                WHERE a.id=? AND c.id=? AND a.outcome='active' AND a.phone_ended_at IS NULL AND a.recording_consent=1
                 AND c.permission='allowed' AND c.evidence<>'' ''',(call_id,contact_id)).fetchone() is not None
 
-    def set_recording_consent(self, call_id, *, sdk_authorized=False, fish_authorized=False):
+    def may_ask_consent(self,call_id):
+        with self._db() as db:
+            return bool(db.execute("""SELECT 1 FROM calls a JOIN contacts c ON c.id=a.contact_id
+                WHERE a.id=? AND a.outcome='active' AND a.phone_connected_at IS NOT NULL AND a.phone_ended_at IS NULL
+                AND c.permission='allowed' AND trim(c.evidence)<>''""",(call_id,)).fetchone())
+
+    def set_recording_consent(self, call_id, *, sdk_authorized=False, fish_authorized=False,
+                              sdk_provider='openai', rtc_authorized=False, ark_analysis_authorized=False, verbal=None):
         with self._db(write=True) as db:
             call=db.execute("SELECT * FROM calls WHERE id=? AND outcome='active'",(call_id,)).fetchone()
-            if not call: raise ValueError("只能为进行中的通话登记录音同意。")
-            if (sdk_authorized or fish_authorized) and not call['seat_confirmed_connection_at']:
+            if not call or call['phone_ended_at']: raise ValueError("只能为进行中的通话登记录音同意。")
+            if verbal:
+                if not call['phone_connected_at']:raise ValueError('缺少手机接通事件。')
+                if not db.execute("SELECT 1 FROM contacts WHERE id=? AND permission='allowed' AND trim(evidence)<>''",(call['contact_id'],)).fetchone():
+                    raise ValueError('本客户的联系许可已经变化。')
+                prompt,quote,record,post=verbal
+                db.execute('UPDATE calls SET automated_consent_prompt=?,automated_consent_quote=?,automated_record=?,automated_post=? WHERE id=?',
+                           (prompt,quote,int(record),int(post),call_id))
+            if sdk_authorized and sdk_provider!=call['inference_provider']:
+                raise ValueError('模型授权与本通选定的服务商不符。')
+            if rtc_authorized and call['audio_transport']!='rtc':
+                raise ValueError('本通未选择火山 RTC。')
+            if ark_analysis_authorized and call['inference_provider']!='ark':
+                raise ValueError('本通未选择方舟文字分析。')
+            if (sdk_authorized or fish_authorized or rtc_authorized or ark_analysis_authorized) and not (call['seat_confirmed_connection_at'] or call['phone_connected_at']):
                 raise ValueError('请先在手机核对并确认接通，再登记本通单通自动授权。')
             self._mark(db,call,True)
             changed = db.execute("UPDATE calls SET recording_consent=1,recording_consent_at=COALESCE(recording_consent_at,?) "
@@ -459,19 +519,23 @@ class Store:
                 db.execute('UPDATE calls SET sdk_consent_at=COALESCE(sdk_consent_at,?) WHERE id=?',(_now(),call_id))
             if fish_authorized and call['voice_provider']=='fish':
                 db.execute('UPDATE calls SET fish_consent_at=COALESCE(fish_consent_at,?) WHERE id=?',(_now(),call_id))
+            if rtc_authorized:
+                db.execute('UPDATE calls SET rtc_consent_at=COALESCE(rtc_consent_at,?) WHERE id=?',(_now(),call_id))
+            if ark_analysis_authorized:
+                db.execute('UPDATE calls SET ark_analysis_consent_at=COALESCE(ark_analysis_consent_at,?) WHERE id=?',(_now(),call_id))
 
     def attach_recording(self, call_id, path):
         path = Path(path).resolve(strict=True)
         if not path.is_file():
             raise ValueError("请选择已保存的录音文件。")
         with self._db(write=True) as db:
-            if not db.execute("UPDATE calls SET recording=? WHERE id=? AND recording_consent=1",
+            if not db.execute("UPDATE calls SET recording=? WHERE id=? AND recording_consent=1 AND COALESCE(automated_record,1)=1",
                               (str(path), call_id)).rowcount:
                 raise ValueError("需要先登记本次通话录音同意。")
 
     def revoke_recording_consent(self, call_id):
         with self._db(write=True) as db:
-            changed = db.execute("UPDATE calls SET recording_consent=0,sdk_consent_at=NULL,fish_consent_at=NULL,recording='',transcript='',analysis='{}',analysis_updated_at=NULL WHERE id=? AND outcome='active'", (call_id,)).rowcount
+            changed = db.execute("UPDATE calls SET recording_consent=0,sdk_consent_at=NULL,fish_consent_at=NULL,rtc_consent_at=NULL,ark_analysis_consent_at=NULL,automated_consent_quote=NULL,automated_consent_prompt=NULL,recording='',transcript='',analysis='{}',analysis_updated_at=NULL WHERE id=? AND outcome='active'", (call_id,)).rowcount
             if not changed:
                 raise ValueError('请选择正在处理的通话。')
             db.execute('DELETE FROM call_facts WHERE call_id=?', (call_id,))
@@ -508,6 +572,6 @@ class Store:
                 raise ValueError("通话记录不存在。")
             if row["outcome"] == "active":
                 raise ValueError("请先结束通话，再清理录音和分析资料。")
-            db.execute("UPDATE calls SET recording='',transcript='',analysis='{}',analysis_updated_at=NULL WHERE id=?", (call_id,))
+            db.execute("UPDATE calls SET recording='',transcript='',analysis='{}',analysis_updated_at=NULL,automated_consent_quote=NULL,automated_consent_prompt=NULL WHERE id=?", (call_id,))
             db.execute("DELETE FROM call_facts WHERE call_id=?", (call_id,))
             return row["recording"] or None

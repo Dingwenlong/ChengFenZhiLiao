@@ -43,3 +43,12 @@
 .voice-listen{display:grid;place-items:center;width:30px;height:30px;margin-right:4px;border-radius:50%;color:#555}
 .voice-listen:hover,.voice-listen:focus-visible{background:#ddd;color:#111}
 .voice-options p{font-size:12px;font-weight:500;margin:6px}
+.journal-tools{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.journal-tools .btn{font-size:12px;padding:5px 8px}
+.journal-head{flex-wrap:wrap}
+.operator-status{margin:0 0 8px;color:#5b5b5b;font-size:12px}
+.batch-preview{display:block;max-height:132px;overflow:auto;overscroll-behavior:contain;margin:10px 0 0}
+.batch-preview>[role=listitem]{display:flex;align-items:baseline;justify-content:space-between;gap:12px;border-top:1px solid #ddd;padding:4px 2px}
+.batch-preview>[role=listitem]>span{overflow-wrap:anywhere;text-align:right}
+.app-shell:has(.live-home) .toast{pointer-events:none}
+.app-shell:has(.live-home) .toast button{pointer-events:auto}

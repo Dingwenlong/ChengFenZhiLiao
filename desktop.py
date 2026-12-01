@@ -2,9 +2,6 @@
 import csv
 import os
 import queue as threadsafe
-import re
-import shutil
-import subprocess
 import threading
 import uuid
 from datetime import date
@@ -12,12 +9,14 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
+import android_phone
 from store import Store
 from catalog import Catalog, PRODUCT_HEADERS
 from customer_needs import CustomerNeeds, HEADERS as PROFILE_HEADERS
 from product_dialogue import ProductDialogue
 from media import Recorder, devices
 from ai_service import transcribe, analyze
+from electron_service import post_consent_error
 
 CONSENT_TEXT = '客户已明确同意由 AI 参与本次通话、录音，并将语音或转写交给阿里云百炼做转写和摘要。'
 PERM = {'pending':'待确认','allowed':'已同意新品电话营销','blocked':'停止营销联系'}
@@ -28,29 +27,18 @@ FIELD = {'summary':'摘要','needs':'客户需求','next_action':'下一步','fo
 def present_date():
     return date.today().isoformat()
 
+
+def legacy_post_error(call,kind):
+    reason=post_consent_error(call,kind)
+    if not reason and kind in ('both','facts') and call['inference_provider']=='ark':
+        return '本通选定了方舟文字分析，请在 Electron 工作台处理。'
+    return reason
+
 def display_phone(number):
     return number[:3]+'****'+number[-4:] if len(number)==11 else number
 
 def data_dir():
     return Path(os.getenv('CALL_DESK_DATA') or (Path(os.getenv('LOCALAPPDATA') or Path.home())/'CustomerCallDesk'))
-
-def enum_adb():
-    adb=shutil.which('adb')
-    if not adb:
-        raise RuntimeError('未找到 Android 平台工具 adb。可改用 Windows 电话应用或手动拨号。')
-    flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
-    run=subprocess.run([adb,'devices'],capture_output=True,text=True,timeout=10,creationflags=flags,check=True)
-    serials=[line.split()[0] for line in run.stdout.splitlines()[1:] if len(line.split())==2 and line.split()[1]=='device']
-    if len(serials)!=1: raise RuntimeError('需要且只能连接一台已授权调试的安卓手机。')
-    return adb,serials[0]
-
-def adb_action(args,serial=None):
-    adb,current=enum_adb()
-    if serial and current!=serial: raise RuntimeError('当前手机与发起通话的手机不同。')
-    p=subprocess.run([adb,'-s',current,'shell',*args],capture_output=True,text=True,timeout=12,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-    if p.returncode or re.search(r'(Exception|Error:|Permission Denial)',p.stderr+p.stdout,re.I):
-        raise RuntimeError('安卓设备拒绝此操作。请在手机上检查权限或手动控制通话。')
-    return current
 
 def ask_error(root,err):
     messagebox.showerror('操作未完成',str(err) or type(err).__name__,parent=root)
@@ -250,10 +238,11 @@ class App:
         opening=ProductDialogue(self.db,self.catalog,self.profiles,r['contact_id']).initial()
         row=opening['row']; match=(row['product_name']+' · '+row['product_id']+f" · 第 {row['version']} 版") if row else '待核实需求或资料，暂无唯一可推荐产品'
         if not messagebox.askyesno('发起单次联系',f"联系 {r['name'] or '客户'}（{display_phone(r['phone'])}）？\n拨前初配：{match}",parent=self.root): return
+        phone=android_phone.connected_phone() if self.dial_mode.get().startswith('安卓') else None
         call_id=self.db.start_call(r['id']);self.active=call_id; self.serial=None; self.outcome.set(''); self.call_context.set(f"当前联系　{r['name']}　{display_phone(r['phone'])}　请在手机上确认接听状态")
         try:
             if self.dial_mode.get().startswith('Windows'):os.startfile('tel:'+r['phone'])
-            elif self.dial_mode.get().startswith('安卓'):self.serial=adb_action(['am','start','-a','android.intent.action.CALL','-d','tel:'+r['phone']])
+            elif phone:self.serial=android_phone.dial(phone,r['phone'])
             else:self.copy_phone()
         finally:self.refresh()
         self.status.set('已打开拨号流程。Windows 可能要求选用电话应用或确认号码；请核对后发起呼叫。')
@@ -295,6 +284,7 @@ class App:
     def start_record(self):
         r=self.current()
         if not r['recording_consent']:raise ValueError('请先取得并登记本次录音及云处理同意。')
+        if r['automated_record']==0:raise ValueError('本通口头授权范围未包括录音。')
         if self.rec or r['recording']:raise ValueError('本通已开始或已保存录音。')
         if not self.chan1.get() or not self.chan2.get() or self.chan1.get()==self.chan2.get():raise ValueError('在设备页选择两个不同的录音输入，分别采集 A、B 两端。')
         p=self.recorddir/f'{self.active}-{uuid.uuid4().hex}.wav';rec=Recorder(p,self.chan1.get(),self.chan2.get());rec.start();self.rec=rec
@@ -340,11 +330,11 @@ class App:
         if self.serial:
             if not messagebox.askyesno('挂断当前通话','已确认手机中仍是本次呼叫，发送挂断键？选“否”后请手动挂断。',parent=self.root):
                 if not messagebox.askyesno('确认电话已结束','已在手机上结束本次呼叫？',parent=self.root):return
-            else:adb_action(['input','keyevent','KEYCODE_ENDCALL'],self.serial)
+            else:android_phone.hang_up(self.serial)
         elif not messagebox.askyesno('确认电话已结束','已在手机或“手机连接”中挂断，或本次未接通？',parent=self.root):return
         self.stop_bot();self.stop_record();call_id=self.active;self.db.finish_call(call_id,result);self.active=None;self.serial=None;self.outcome.set('');self.call_context.set('当前没有进行中的通话');self.refresh();self.status.set('处理结果已保存。')
         r=self.db.get_call(call_id)
-        if self.auto_analyze.get() and r['recording_consent'] and r['recording']:
+        if self.auto_analyze.get() and r['recording'] and not legacy_post_error(r,'both'):
             if not self.key.get().strip():self.status.set('录音已保存。填写云服务密钥后，可从档案中转写与提取。');return
             self.add_job('both',r)
 
@@ -369,30 +359,37 @@ class App:
     def run_ai(self,kind):
         if self.cloud_busy:raise ValueError('已有分析任务正在进行。')
         r=self.history_call();key=self.key.get().strip()
-        if not r['recording_consent'] or not key:raise ValueError('此操作需要当次云处理同意与北京百炼 API Key。')
-        if self.active==r['id']:raise ValueError('通话结束后再处理。')
+        reason=legacy_post_error(r,kind)
+        if reason:raise ValueError(reason)
+        if not key:raise ValueError('此操作需要北京百炼 API Key。')
         arg=r['recording'] if kind=='asr' else r['transcript']
         if not arg:raise ValueError('请先录音。提取关键信息还需要先完成转写。')
         if not messagebox.askyesno('云端处理',f"仅将本通{'录音' if kind=='asr' else '转写'}发送到已配置的阿里云百炼，继续？",parent=self.root):return
         self.add_job(kind,r)
 
     def add_job(self,kind,r):
-        self.jobs.put((kind,r,self.key.get().strip(),self.wid.get().strip()))
+        self.jobs.put((kind,r['id'],self.key.get().strip(),self.wid.get().strip()))
         self.next_job()
 
     def next_job(self):
         if self.cloud_busy:return
-        try:kind,r,key,space=self.jobs.get_nowait()
+        try:kind,call_id,key,space=self.jobs.get_nowait()
         except threadsafe.Empty:return
-        self.cloud_busy=True;self.status.set(f"正在云端处理第 {r['id']} 通记录…")
+        self.cloud_busy=True;self.status.set(f"正在云端处理第 {call_id} 通记录…")
         def worker():
             try:
-                text=r['transcript']
+                r=self.db.get_call(call_id)
+                reason=legacy_post_error(r,kind)
+                if reason:raise ValueError(reason)
                 if kind in ('asr','both'):
-                    text=transcribe(Path(r['recording']),key,space);self.db.save_transcript(r['id'],text)
-                if kind in ('facts','both'):self.db.save_analysis(r['id'],analyze(text,key,space))
-                self.events.put(('saved',r['id']))
-            except Exception as e:self.events.put(('error',f"第 {r['id']} 通处理未完成：{e}。可在通话档案重试。"))
+                    text=transcribe(Path(r['recording']),key,space);self.db.save_transcript(call_id,text)
+                if kind in ('facts','both'):
+                    r=self.db.get_call(call_id)
+                    reason=legacy_post_error(r,'facts')
+                    if reason:raise ValueError(reason)
+                    self.db.save_analysis(call_id,analyze(r['transcript'],key,space,purpose=r['purpose']))
+                self.events.put(('saved',call_id))
+            except Exception as e:self.events.put(('error',f"第 {call_id} 通处理未完成：{e}。可在通话档案重试。"))
         threading.Thread(target=worker,daemon=True).start()
 
     def pump(self):

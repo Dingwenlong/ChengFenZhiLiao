@@ -20,6 +20,8 @@ from pathlib import Path
 
 
 FIELDS = ("summary", "needs", "next_action", "follow_up_time", "customer_intent")
+ARK_CHAT = "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+ARK_MODEL = "deepseek-v4-1-flash-261017"
 
 
 def _settings(key, workspace_id=None):
@@ -41,6 +43,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _complete(payload, settings):
     token, url = settings
+    provider = '火山方舟' if url == ARK_CHAT else '百炼'
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         url, data=body,
@@ -53,17 +56,17 @@ def _complete(payload, settings):
         # Do not surface server-echoed prompts, audio, or credentials.
         hints = {401: "请核对北京地域密钥。", 403: "请确认模型与工作空间权限。",
                  404: "请确认模型及工作空间接入地址。", 429: "请稍后重试。"}
-        raise RuntimeError(f"百炼请求失败（HTTP {exc.code}）。{hints.get(exc.code, '')}") from None
+        raise RuntimeError(f"{provider}请求失败（HTTP {exc.code}）。{hints.get(exc.code, '')}") from None
     except (urllib.error.URLError, socket.timeout, TimeoutError, OSError):
-        raise RuntimeError("无法连接百炼北京服务，或请求超时。请检查网络后重试。") from None
+        raise RuntimeError(f"无法连接{provider}北京服务，或请求超时。请检查网络后重试。") from None
     except (ValueError, UnicodeError):
-        raise RuntimeError("百炼返回的内容无法解析。") from None
+        raise RuntimeError(f"{provider}返回的内容无法解析。") from None
     try:
         content = result["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError):
-        raise RuntimeError("百炼响应缺少识别或生成结果。") from None
+        raise RuntimeError(f"{provider}响应缺少识别或生成结果。") from None
     if not isinstance(content, str):
-        raise RuntimeError("百炼响应内容不是文本。")
+        raise RuntimeError(f"{provider}响应内容不是文本。")
     return content.strip()
 
 
@@ -126,7 +129,7 @@ def transcribe(path: Path, key=None, workspace_id=None) -> str:
     return "\n".join(parts)
 
 
-def analyze(text: str, key=None, workspace_id=None, *, purpose='product') -> dict:
+def analyze(text: str, key=None, workspace_id=None, *, purpose='product', provider='bailian') -> dict:
     """Return {field: {value, evidence}} with exact transcript support, or nulls."""
     if not text or not text.strip():
         raise ValueError("请先生成或填写通话文字。")
@@ -144,12 +147,16 @@ def analyze(text: str, key=None, workspace_id=None, *, purpose='product') -> dic
         "一段连续逐字原话。没有充分依据时，value 和 evidence 均为 null。"
         "不要把未说明日期的相对时间换算成具体日期。"
     )
-    content = _complete({
-        "model": "qwen-flash", "messages": [{"role": "system", "content": instruction},
-                                            {"role": "user", "content": text}],
-        "enable_thinking": False, "response_format": {"type": "json_object"},
-        "stream": False,
-    }, _settings(key, workspace_id))
+    if provider=='ark':
+        if not key:raise ValueError('请配置方舟标准 API Key。')
+        settings=(key,ARK_CHAT)
+        parameters=dict(model=ARK_MODEL,thinking={'type':'enabled'},reasoning_effort='low')
+    elif provider=='bailian':
+        settings=_settings(key,workspace_id)
+        parameters=dict(model='qwen-flash',enable_thinking=False)
+    else:raise ValueError('未知的文字分析服务。')
+    content = _complete({**parameters, "messages":[{"role":"system","content":instruction},{"role":"user","content":text}],
+                         "response_format":{"type":"json_object"},"stream":False},settings)
     try:
         result = json.loads(content)
     except ValueError:

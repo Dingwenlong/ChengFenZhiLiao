@@ -1,4 +1,4 @@
-"""Turn-based call audio: Beijing ASR, locally approved replies, local Chinese TTS."""
+"""Turn-based phone audio, recognition, approved replies and voice output."""
 import base64
 import os
 import queue
@@ -10,6 +10,7 @@ from collections import deque
 from pathlib import Path
 
 from ai_service import _complete, _mono_wav, _settings
+from local_asr import load_recognizer
 
 
 FRAME_MS = 40
@@ -154,12 +155,15 @@ class GuidedAgent:
 
     def __init__(self, caller_input_id, reply_output_id, on_status, key=None, workspace_id=None,
                  *, get_initial, get_reply, authorize, can_process, on_decline=None,
-                 still_current=None, on_handoff=None, on_phase=None, on_played=None, render_voice=None):
+                 still_current=None, on_handoff=None, on_phase=None, on_played=None, render_voice=None,
+                 asr_provider='dashscope', rtc=None):
         self.source = caller_input_id
         self.sink = reply_output_id
         self.on_status = on_status
         self.key = key
         self.workspace = workspace_id
+        self.asr_provider = asr_provider
+        self.rtc = rtc
         self.get_initial = get_initial
         self.get_reply = get_reply
         self.authorize = authorize
@@ -187,16 +191,25 @@ class GuidedAgent:
             raise ValueError('当前通话或客户授权已失效。')
         if any(type(id_) is not int or id_ < 0 for id_ in (self.source, self.sink)):
             raise ValueError('请分别选择客户音轨输入与坐席回放输出。')
-        settings = _settings(self.key, self.workspace)
-        self.key = None
         sd = _sound()
         self.input_rate = _rate(sd, self.source, 'input')
         self.output_rate = _rate(sd, self.sink, 'output')
-        self.thread = threading.Thread(target=self._run, args=(sd, settings), daemon=True)
+        if self.asr_provider == 'local':
+            recognize = load_recognizer()
+        elif self.asr_provider == 'dashscope':
+            settings = _settings(self.key, self.workspace)
+
+            def recognize(pcm):
+                return _recognize(pcm, settings)
+        else:
+            raise ValueError('请选择有效的来话识别方式。')
+        self.key = None
+        self.thread = threading.Thread(target=self._run, args=(sd, recognize), daemon=True)
         self.thread.start()
 
     def stop(self):
         self.ended.set()
+        if self.rtc:self.rtc.close()
 
     def _capture(self, data, frames, timing, status):
         if self.ended.is_set():
@@ -204,16 +217,23 @@ class GuidedAgent:
         try:
             if status and status.input_overflow:
                 raise RuntimeError('客户输入发生丢音。')
-            item = self.vad.feed(_asr_frame(data, self.input_rate))
-            if item is not None:
-                self.turns.put_nowait(item)
+            pcm=_asr_frame(data,self.input_rate)
+            if self.rtc:
+                if self.rtc.ready.is_set():self.rtc.publish_customer(pcm)
+            else:self._customer_frame(pcm)
         except (queue.Full, RuntimeError) as exc:
             self.audio_error = str(exc) or '多段客户讲话尚未处理。'
             self.stop()
 
+    def _customer_frame(self,pcm):
+        if self.ended.is_set():return
+        item=self.vad.feed(pcm)
+        if item is not None:self.turns.put_nowait(item)
+
     def _check_active(self):
         if self.ended.is_set():
             return False
+        if self.rtc:self.rtc.check()
         if not self.can_process():
             raise RuntimeError('通话或当次授权已结束。')
         return True
@@ -234,6 +254,7 @@ class GuidedAgent:
 
         threading.Thread(target=work, daemon=True).start()
         while not self.ended.is_set():
+            if self.rtc:self.rtc.check()
             try:
                 succeeded, value = result.get(timeout=.08)
             except queue.Empty:
@@ -260,7 +281,8 @@ class GuidedAgent:
             self.on_phase('interrupted')
             return
         self.on_phase('synthesizing')
-        pcm = self._wait_for_result(self.render_voice, plan, self.output_rate) if self.render_voice else self._wait_for_result(synthesize, plan['text'], self.output_rate)
+        rate=ASR_RATE if self.rtc else self.output_rate
+        pcm = self._wait_for_result(self.render_voice, plan, rate) if self.render_voice else self._wait_for_result(synthesize, plan['text'], rate)
         if not self._check_active() or generation != self.vad.generation:
             if plan.get('end') and not self.ended.is_set():
                 raise RuntimeError('请核对客户的新问题。')
@@ -270,10 +292,17 @@ class GuidedAgent:
         if not self.authorize(plan):
             raise RuntimeError('播报前复核未通过，可能有调价、停用或客户分配变化。')
         block_bytes = self.output_rate * 2 * FRAME_MS // 1000
+        if self.rtc:
+            def cancelled():
+                if not self._check_active() or generation!=self.vad.generation:return True
+                if not self.still_current(plan):raise RuntimeError('播报依据已变化，已停止 RTC 回话。')
+                return False
+            blocks=self.rtc.reply_blocks(pcm,self.output_rate,cancelled)
+        else:
+            blocks=(pcm[i:i+block_bytes] for i in range(0,len(pcm),block_bytes))
         next_check = 0
-        output.start()
         try:
-            for index in range(0, len(pcm), block_bytes):
+            for index,block in enumerate(blocks):
                 if self.ended.is_set() or generation != self.vad.generation:
                     if plan.get('end') and not self.ended.is_set():
                         raise RuntimeError('客户已打断结束提示。')
@@ -286,20 +315,25 @@ class GuidedAgent:
                     if not self.still_current(plan):
                         raise RuntimeError('播报中的产品资料或分配已更新，已截断这段语音。')
                     next_check = time.monotonic() + .2
-                output.write(pcm[index:index + block_bytes])
+                if index==0:output.start()
+                output.write(block)
                 if index == 0:
                     self.on_phase('speaking')
-            output.stop()  # Drain the last small hardware buffer at a normal end.
+            if self.ended.is_set() or generation!=self.vad.generation:
+                if not self.ended.is_set():self.on_phase('interrupted')
+                return
+            output.stop()  # Drain the phone return device, including audio received through RTC.
             if (self.on_played and self._check_active() and generation == self.vad.generation
                     and self.still_current(plan)):
                 self.on_played(plan)
         finally:
-            if output.active:
-                output.abort()
+            try:blocks.close()
+            finally:
+                if output.active:output.abort()
         if plan.get('end'):
             raise RuntimeError('本轮标准答复已完成。')
 
-    def _run(self, sd, settings):
+    def _run(self, sd, recognize):
         message = '标准答复语音已停止。'
         try:
             if not self._check_active():
@@ -310,6 +344,10 @@ class GuidedAgent:
                 output = sd.RawOutputStream(device=self.sink, channels=1, dtype='int16',
                                             samplerate=self.output_rate, latency='low')
                 try:
+                    if self.rtc:
+                        self.on_status('已打开手机音频端点，正在连接火山 RTC 纯音频房间。')
+                        self.rtc.open(self._customer_frame,self.can_process)
+                        self.on_status('电话端和 AI 端均已开始接收 RTC 音频。')
                     self._speak(output, self.get_initial(), 0)
                     if not self.ended.is_set(): self.on_phase('listening')
                     self.on_status('正在听取客户问题，匹配本客户已批准的答复。')
@@ -321,7 +359,7 @@ class GuidedAgent:
                         if not self._check_active():
                             break
                         self.on_phase('recognizing')
-                        text = self._wait_for_result(_recognize, pcm, settings)
+                        text = self._wait_for_result(recognize, pcm)
                         if not self._check_active():
                             break
                         if not text:
