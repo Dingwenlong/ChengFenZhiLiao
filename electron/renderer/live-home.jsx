@@ -5,6 +5,7 @@ import VoicePicker,{portrait} from './voice-picker';
 import './live-home.css';
 import SdkDialogue from './sdk-dialogue';
 import {phoneAttention} from './call-controls';
+import ArticleBatch from './article-batch';
 
 const poses = {
   idle:      {label:'待机', image:'idle', icon:Circle, motion:'breathe'},
@@ -67,13 +68,14 @@ function Metrics({stats}){
 
 function BatchControl({s,dialog,act,refresh,notify}){
   const running=Boolean(s.unattended?.enabled);
+  const [preparing,setPreparing]=useState(false);
   const [stopping,setStopping]=useState(false);
   const stopLock=useRef(false);
-  function start(){
+  function legacyStart(){
     act(async()=>{
       const current=await refresh();
       if(current.unattended?.enabled||current.active)throw Error('请先处理当前通话。');
-      const rows=current.queue.filter(row=>row.status==='queued');
+      const rows=current.queue.filter(row=>row.status==='queued'&&!row.article_id);
       if(!rows.length)throw Error('今日没有待拨任务。请先在客户资料中安排排期。');
       const notices=rows.filter(row=>row.purpose==='notice').length;
       const names=new Map(current.notices.filter(row=>row.effective_status==='有效').map(row=>[row.code,row.name]));
@@ -102,8 +104,11 @@ function BatchControl({s,dialog,act,refresh,notify}){
     catch(e){notify(readError(e),true);}
     finally{stopLock.current=false;setStopping(false);}
   }
-  return <Btn kind={running?'primary':'plain'} icon={running?Square:Play} disabled={stopping||(!running&&Boolean(s.active))}
-    onClick={running?stop:start}>{stopping?'正在停止…':running?'停止无人值守':'开始无人值守'}</Btn>;
+  return <><Btn kind={running?'primary':'plain'} icon={running?Square:Play} disabled={stopping||(!running&&Boolean(s.active))}
+    onClick={running?stop:()=>setPreparing(true)}>{stopping?'正在停止…':running?'停止无人值守':s.sdk_demo_enabled?'模拟拨前检查':'开始无人值守'}</Btn>
+    {s.sdk_demo_model==='fixture'&&!s.active&&s.article_demo_remaining>0&&
+      <Btn kind="primary" onClick={()=>act(()=>request('article_demo_next'))}>下一通模拟</Btn>}
+    {preparing&&!running&&!s.active&&<ArticleBatch s={s} close={()=>setPreparing(false)} legacy={legacyStart} refresh={refresh} notify={notify}/>}</>;
 }
 
 function EventLog({logs,control,operatorStatus}){
@@ -122,7 +127,7 @@ export default function LiveHome({s,controls,refresh,act,dialog,notify}){
         <Metrics stats={s.stats}/>
         <SdkDialogue s={s} refresh={refresh}/>
         <EventLog logs={s.logs || []} operatorStatus={s.sdk_demo_enabled?'':s.unattended?.status}
-          control={!s.sdk_demo_enabled&&<BatchControl {...{s,act,dialog,refresh,notify}}/>}/>
+          control={(!s.sdk_demo_enabled||s.sdk_demo_model==='fixture')&&<BatchControl {...{s,act,dialog,refresh,notify}}/>}/>
       </section>
       <ActivityFigure s={s} controls={controls} refresh={refresh}/>
     </main>

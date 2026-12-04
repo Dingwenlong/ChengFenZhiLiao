@@ -223,16 +223,16 @@ class Store:
             join_queue = "JOIN daily_queue q ON q.contact_id=c.id AND q.day=:day"
         else:
             # An undialed customer can appear on lists for more than one day.
-            join_queue = """LEFT JOIN daily_queue q ON q.contact_id=c.id AND (q.purpose='notice' OR q.id=(
+            join_queue = """LEFT JOIN daily_queue q ON q.contact_id=c.id AND (q.purpose='notice' OR q.article_id IS NOT NULL OR q.id=(
                 SELECT latest.id FROM daily_queue latest
-                WHERE latest.contact_id=c.id AND latest.purpose='product' ORDER BY latest.day DESC LIMIT 1
+                WHERE latest.contact_id=c.id AND latest.purpose='product' AND latest.article_id IS NULL ORDER BY latest.day DESC LIMIT 1
             ))"""
         params = {"keyword": keyword.strip(), "day": day, "permission": permission, "status": status}
         with self._db() as db:
             rows = db.execute(f"""
                 SELECT c.id, c.name, c.phone, c.permission, c.evidence,
                        q.id AS queue_id, q.day AS scheduled_day, q.status AS queue_status,
-                       q.purpose,q.notice_code,q.case_ref,q.params_json,
+                       q.purpose,q.notice_code,q.case_ref,q.params_json,q.article_id,q.article_version,
                        COALESCE((SELECT n.name FROM calls a JOIN notice_receipts n ON n.call_id=a.id WHERE a.queue_id=q.id),
                            (SELECT v.name FROM notice_versions v WHERE v.code=q.notice_code ORDER BY version DESC LIMIT 1)) AS notice_name
                 FROM contacts c {join_queue}
@@ -295,8 +295,9 @@ class Store:
         with self._db(write=True) as db:
             existing = db.execute("SELECT count(DISTINCT contact_id) FROM daily_queue WHERE day=?", (day,)).fetchone()[0]
             eligibility = """c.permission='allowed' AND trim(c.evidence)<>''
-                AND NOT EXISTS (SELECT 1 FROM daily_queue q WHERE q.day=:day AND q.contact_id=c.id AND q.purpose='product')
-                AND NOT EXISTS (SELECT 1 FROM calls a WHERE a.contact_id=c.id AND a.purpose='product')"""
+                AND NOT EXISTS (SELECT 1 FROM daily_queue q WHERE q.day=:day AND q.contact_id=c.id AND q.purpose='product' AND q.article_id IS NULL)
+                AND NOT EXISTS (SELECT 1 FROM calls a JOIN daily_queue old ON old.id=a.queue_id
+                    WHERE a.contact_id=c.id AND a.purpose='product' AND old.article_id IS NULL)"""
             same_day = "EXISTS(SELECT 1 FROM daily_queue q WHERE q.day=:day AND q.contact_id=c.id)"
             same = db.execute(f"""INSERT INTO daily_queue(day,contact_id,status)
                 SELECT :day,c.id,'queued' FROM contacts c WHERE {eligibility} AND {same_day}""",{'day':day}).rowcount if limit else 0
@@ -316,14 +317,16 @@ class Store:
             return [dict(r) for r in rows]
 
     def start_call(self, queue_id, *, scope_checked=False, revision=None, voice=(None,None,None),
-                   inference_provider='openai', audio_transport='local',expected_number=None,expected_target=None,cancellation=None):
+                   inference_provider='openai', audio_transport='local',expected_number=None,expected_target=None,cancellation=None,article_demo=False):
         with self._db(write=True) as db:
             if db.execute("SELECT 1 FROM calls WHERE outcome='active'").fetchone():
                 raise ValueError("已有进行中的通话，请先登记结果。")
             q = db.execute("""
-                SELECT q.contact_id,q.purpose,c.phone FROM daily_queue q JOIN contacts c ON c.id=q.contact_id
+                SELECT q.contact_id,q.purpose,q.article_id,q.article_version,c.phone FROM daily_queue q JOIN contacts c ON c.id=q.contact_id
                 WHERE q.id=? AND q.day=? AND q.status='queued' AND c.permission='allowed'
-                    AND trim(c.evidence)<>'' AND (q.purpose='notice' OR NOT EXISTS (SELECT 1 FROM calls a WHERE a.contact_id=c.id AND a.purpose='product'))
+                    AND trim(c.evidence)<>'' AND (q.article_id IS NOT NULL OR q.purpose='notice' OR NOT EXISTS (
+                        SELECT 1 FROM calls a JOIN daily_queue old ON old.id=a.queue_id
+                        WHERE a.contact_id=c.id AND a.purpose='product' AND old.article_id IS NULL))
             """,(queue_id,_today())).fetchone()
             if not q:
                 raise ValueError("该任务已处理、已到期或客户尚未同意营销电话。")
@@ -332,21 +335,34 @@ class Store:
             if expected_target and (q['contact_id'],q['phone'],q['purpose'])!=expected_target:
                 raise ValueError('本批任务对象发生变化，请重新审阅名单。')
             at=_now()
+            article = None
+            if q['article_id'] is not None:
+                from article_runs import current_task
+                if not expected_target or not current_task(db,queue_id,revision):
+                    raise ValueError('文章或客户资料已变化，请重新检查文章批次。')
+                article=db.execute('SELECT title,source,body FROM article_versions WHERE article_id=? AND version=?',
+                                   (q['article_id'],q['article_version'])).fetchone()
             if q['purpose']=='notice':
                 if scope_checked is not True:raise ValueError('请先核实现有许可覆盖该通知事项。')
                 from notices import task_preview, signature, dump
-                notice=task_preview(db,queue_id)
-                if revision is not None and signature(notice)!=revision:
-                    raise ValueError('通知或客户字段已经更新，请重新核对拨前预览。')
+                if article:
+                    notice=dict(code='article-'+str(q['article_id']),version=q['article_version'],name=article['title'],
+                                source=article['source'],body=article['body'],faqs={})
+                    notice_signature=revision
+                else:
+                    notice=task_preview(db,queue_id)
+                    notice_signature=signature(notice)
+                    if revision is not None and notice_signature!=revision:
+                        raise ValueError('通知或客户字段已经更新，请重新核对拨前预览。')
             call_id = db.execute('''INSERT INTO calls(queue_id,contact_id,started_at,purpose,voice_id,voice_provider,voice_reference,inference_provider,audio_transport)
                                  VALUES(?,?,?,?,?,?,?,?,?)''',(queue_id,q['contact_id'],at,q['purpose'],*voice,inference_provider,audio_transport)).lastrowid
             if q['purpose']=='notice':
                 db.execute('''INSERT INTO notice_receipts(call_id,code,version,name,source,body,faqs,signature,scope_checked_at)
                     VALUES(?,?,?,?,?,?,?,?,?)''',(call_id,notice['code'],notice['version'],notice['name'],notice['source'],
-                    notice['body'],dump(notice['faqs']),signature(notice),at))
+                    notice['body'],dump(notice['faqs']),notice_signature,at))
             db.execute("UPDATE daily_queue SET status='active' WHERE id=?", (queue_id,))
             self._log(db,"call","开始准备本次联系。",call_id,q["contact_id"])
-            if expected_target:self._log(db,'call','按坐席启动的无人值守批次拨打。',call_id,q['contact_id'])
+            if expected_target:self._log(db,'call','已准备文章模拟通话。' if article_demo else '按坐席启动的无人值守批次拨打。',call_id,q['contact_id'])
             if cancellation is not None and cancellation.is_set():raise ValueError('无人值守已停止。')
             return call_id
 

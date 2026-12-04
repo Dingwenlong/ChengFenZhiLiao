@@ -127,6 +127,113 @@ class UnattendedCalls(unittest.TestCase):
         self.assertIn('本地模型缺失',self.s.batch_status)
         self.assertFalse(self.dials)
 
+    def test_checked_article_batch_personalizes_two_calls_and_preserves_operator_receipt(self):
+        article=self.s.call('article_publish',dict(title='预约提醒',purpose='notice',
+            body='您的预约时间是{{预约时间}}，地点是{{地点}}。'))
+        people=[dict(contact_id=i,params={'预约时间':hour,'地点':place})
+                for i,hour,place in [(1,'周四十点','东区门店'),(2,'周五两点','西区门店')]]
+        params=dict(article_id=article['id'],version=1,recipients=people)
+        self.assertIsNone(self.s.call('article_check',{**params,'recipients':[dict(contact_id=1,params={})]})['token'])
+        checked=self.s.call('article_check',params)
+        self.assertTrue(checked['token'],checked['issues'])
+        start=dict(caller_name='模拟门店',article_token=checked['token'],notice_scope_checked=True)
+        self.assertEqual(self.s.call('unattended_start',start)['count'],2)
+        for i,person in enumerate(people):
+            self.wait(lambda:len(self.watches)>i and self.watches[i].dispatched_once.is_set())
+            watch=self.watches[i];watch.report('active')
+            self.wait(lambda:self.s.voice_phase=='listening')
+            call=self.s.active
+            record=self.s.call('call_detail',{'call_id':call})['article']
+            played=[t for t in record['turns'] if t['event']=='played']
+            self.assertEqual(record['version'],1)
+            self.assertTrue(played)
+            self.assertIn(person['params']['地点'],played[0]['text'])
+            self.assertIn(person['params']['预约时间'],played[0]['text'])
+            self.assertIn('{{地点}}',played[0]['citations'][0]['text'])
+            self.audio.remote_utterance()
+            self.wait(lambda:watch.hangups==1)
+            watch.report('ended')
+            self.wait(lambda:self.s.db.get_call(call)['ended_at'])
+            info=self.s.op_call_detail(call)['article']
+            self.assertEqual(info['suggested_quote'],'我收到了')
+            self.assertFalse(info['confirmed_at'])
+            self.s.call('review_notice',dict(call_id=call,action='confirm',quote=info['suggested_quote']))
+            self.assertTrue(self.s.op_call_detail(call)['article']['confirmed_at'])
+        self.wait(lambda:self.s.batch is None)
+        self.assertEqual(self.s.op_activity()['stats']['converted'],0)
+        self.assertFalse(self.s.op_article_candidates(article['id']))
+        self.assertEqual([r['status'] for r in self.s.db.queue() if not r['article_id']],['queued','queued'])
+        self.assertTrue(all('文章' in prompt and '火山方舟' in prompt for _,prompt in self.prompts))
+
+    def test_changed_article_or_contact_invalidates_check_before_adb(self):
+        article=self.s.op_article_publish('新品','轻量随行杯采用不锈钢。','product')
+        people=[dict(contact_id=1,params={})]
+        def check():return self.s.op_article_check(article['id'],people)['token']
+        def start(token):self.s.call('unattended_start',dict(caller_name='测试',article_token=token))
+        token=check()
+        self.s.op_permission(1,'allowed','新的模拟许可依据')
+        with self.assertRaisesRegex(ValueError,'变化'):start(token)
+        token=check()
+        self.s.op_article_publish('新品','随行杯有可拆卸杯盖。','product',article_id=article['id'],expected_version=1)
+        with self.assertRaisesRegex(ValueError,'变化'):start(token)
+        self.assertFalse(self.dials)
+        self.assertFalse(any(row['article_id'] for row in self.s.db.queue()))
+
+    def test_replacement_during_output_interrupts_article_and_preserves_old_archive(self):
+        article=self.s.op_article_publish('预约提醒','本次预约在东区门店，请携带预约凭证。','notice')
+        check=self.s.op_article_check(article['id'],[dict(contact_id=1,params={}),dict(contact_id=2,params={})])
+        self.assertIsNotNone(check['token'],check['issues'])
+        started=threading.Event()
+        release=threading.Event()
+        def write(block):
+            started.set()
+            if not release.wait(5):raise RuntimeError('测试输出超时')
+        self.audio.write=write
+        self.s.call('unattended_start',dict(caller_name='模拟门店',article_token=check['token'],notice_scope_checked=True))
+        self.wait(lambda:self.watches and self.watches[0].dispatched_once.is_set())
+        watch=self.watches[0];watch.report('active')
+        try:
+            self.assertTrue(started.wait(5))
+            cid=self.s.active
+            self.s.call('article_publish',dict(title='预约变更',purpose='notice',body='请到西区门店。',article_id=article['id'],expected_version=1))
+        finally:
+            release.set()
+        self.wait(lambda:self.s.batch is None)
+        self.assertEqual(len(self.dials),1)
+        self.assertFalse(watch.hangup_sent)
+        old=self.s.op_call_detail(cid)['article']
+        self.assertEqual(old['version'],1);self.assertIn('东区',old['body'])
+        self.assertEqual([t['event'] for t in old['turns']],['started','interrupted'])
+        watch.report('ended');self.wait(lambda:self.s._current()['phone_ended_at'])
+        self.s.call('finish',dict(outcome='connected',call_id=cid))
+        self.s.call('delete_media',dict(call_id=cid))
+        cleared=self.s.op_call_detail(cid)['article']
+        self.assertEqual(cleared['turns'],[]);self.assertFalse(cleared['body'])
+        self.assertEqual(self.s.op_article_get(article['id'])['version'],2)
+
+    def test_article_product_and_legacy_product_remain_independent(self):
+        a=self.s.op_article_publish('随行杯','标准价 199 元，会员价 159 元，仅限注册会员。','product')
+        selected=[dict(contact_id=1,params={})]
+        check=self.s.op_article_check(a['id'],selected)
+        self.s.call('unattended_start',dict(caller_name='模拟门店',article_token=check['token'],notice_scope_checked=True))
+        self.wait(lambda:self.watches and self.watches[0].dispatched_once.is_set())
+        watch=self.watches[0];watch.report('active')
+        self.wait(lambda:watch.hangups==1)
+        watch.report('ended');self.wait(lambda:self.s.batch is None)
+        legacy=self.s.op_start_call(1,'manual')
+        self.assertIsNone(self.s.op_call_detail(legacy['call_id'])['article'])
+
+    def test_checked_personal_fields_become_stale_after_source_appointment_changes(self):
+        a=self.s.op_article_publish('到店预约','请到{{地点}}报到。','notice')
+        known=next(c for c in self.s.op_article_candidates(a['id']) if c['contact_id']==2)
+        self.assertEqual(known['params'],{'地点':'东区'})
+        selected=[dict(contact_id=2,params=known['params'])]
+        check=self.s.op_article_check(a['id'],selected)
+        self.s.op_schedule_notice(2,'A',date.today().isoformat(),{'地点':'南区'},case_ref='TEST-2')
+        with self.assertRaisesRegex(ValueError,'变化'):
+            self.s.call('unattended_start',dict(caller_name='模拟门店',article_token=check['token'],notice_scope_checked=True))
+        self.assertFalse(self.dials)
+
     def test_two_tasks_wait_for_actual_connection_and_disconnection_and_keep_notice_receipt_for_review(self):
         self.assertEqual(self.start()['count'],2)
         self.wait(lambda:self.watches and self.watches[0].dispatched_once.is_set())

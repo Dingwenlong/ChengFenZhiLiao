@@ -17,6 +17,24 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
   -webkit-app-region: drag;
 }
 .global-nav .brand { flex: 0 0 auto; }
+.brand-wave { display: block; }
+.brand-wave-bars > rect {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: brand-wave-rise 940ms ease-in-out infinite alternate;
+}
+.brand-wave-bars > :nth-child(2) { animation-delay: -560ms; }
+.brand-wave-bars > :nth-child(3) { animation-delay: -240ms; }
+.brand-wave-bars > :nth-child(4) { animation-delay: -820ms; }
+.brand-wave-bars > :nth-child(5) { animation-delay: -390ms; }
+@keyframes brand-wave-rise {
+  from { transform: scaleY(.45); fill: #909090; }
+  to { transform: scaleY(1.35); fill: #000; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .brand-wave-bars > rect { animation: none; }
+  .brand-mark[data-running="true"] .brand-wave { border-bottom: 2px solid currentColor; }
+}
 .global-nav nav, .global-nav button, .window-controls {
   app-region: no-drag;
   -webkit-app-region: no-drag;
@@ -114,7 +132,7 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
   .global-nav .brand { gap: 6px; font-size: 15px; }
   .global-nav .brand > span:last-child { display: inline; }
   .brand-mark { border: 0; padding: 0; }
-  .brand-mark svg { width: 18px; }
+  .brand-mark :is(img, .brand-wave) { width: 18px; height: 18px; }
   .global-nav nav { min-width: 0; gap: 0; overflow-x: auto; }
   .global-nav nav button { padding: 7px; font-size: 13px; }
   .window-action { width: 29px; height: 31px; }

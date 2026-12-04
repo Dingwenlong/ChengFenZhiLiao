@@ -1,5 +1,6 @@
 import React, {useState} from 'react';
 import {Products} from './library';
+import Articles from './articles';
 import {Btn, Field, localTime, readError, request} from './shared';
 import './notices.css';
 
@@ -97,8 +98,10 @@ function Notices({s,dialog,refresh,notify}) {
 }
 
 export default function Handbook(props){
-  const [section,setSection]=useState('products');
-  return <><div className="under-tabs handbook-types" aria-label="话术类型">
+  const [section,setSection]=useState(props.previewId?'products':'articles');
+  if(section==='articles')return <Articles {...props} openLegacy={()=>setSection('products')}/>;
+  return <><div className="under-tabs handbook-types" aria-label="旧版话术资料">
+    <button onClick={()=>{props.setPreviewId(null);setSection('articles');}}>返回文章</button>
     <button className={section==='products'?'on':''} aria-pressed={section==='products'} onClick={()=>setSection('products')}>产品推荐</button>
     <button className={section==='notices'?'on':''} aria-pressed={section==='notices'} onClick={()=>setSection('notices')}>客户通知</button>
   </div>{section==='products'?<Products {...props}/>:<Notices {...props}/>}</>;

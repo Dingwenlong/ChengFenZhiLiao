@@ -156,7 +156,7 @@ class GuidedAgent:
     def __init__(self, caller_input_id, reply_output_id, on_status, key=None, workspace_id=None,
                  *, get_initial, get_reply, authorize, can_process, on_decline=None,
                  still_current=None, on_handoff=None, on_phase=None, on_played=None, render_voice=None,
-                 asr_provider='dashscope', rtc=None):
+                 asr_provider='dashscope', rtc=None, on_interrupted=None):
         self.source = caller_input_id
         self.sink = reply_output_id
         self.on_status = on_status
@@ -173,6 +173,7 @@ class GuidedAgent:
         self.on_handoff = on_handoff
         self.on_phase = on_phase or (lambda phase: None)
         self.on_played = on_played
+        self.on_interrupted = on_interrupted
         self.render_voice = render_voice
         self.ended = threading.Event()
         self.thread = None
@@ -301,6 +302,7 @@ class GuidedAgent:
         else:
             blocks=(pcm[i:i+block_bytes] for i in range(0,len(pcm),block_bytes))
         next_check = 0
+        completed = False
         try:
             for index,block in enumerate(blocks):
                 if self.ended.is_set() or generation != self.vad.generation:
@@ -326,10 +328,14 @@ class GuidedAgent:
             if (self.on_played and self._check_active() and generation == self.vad.generation
                     and self.still_current(plan)):
                 self.on_played(plan)
+                completed = True
         finally:
-            try:blocks.close()
+            try:
+                if self.on_interrupted and not completed:self.on_interrupted(plan)
             finally:
-                if output.active:output.abort()
+                try:blocks.close()
+                finally:
+                    if output.active:output.abort()
         if plan.get('end'):
             raise RuntimeError('本轮标准答复已完成。')
 

@@ -21,6 +21,7 @@ contextBridge.exposeInMainWorld('desk', {
     },
   },
   request, call: request, onEvent, subscribe: onEvent,
+  importArticle: () => ipcRenderer.invoke('desk:import-article'),
   importFile: (kind,context) => ipcRenderer.invoke('desk:import', kind, context),
   saveTemplate: (kind,context) => ipcRenderer.invoke('desk:save-template', kind, context),
   playRecording: callId => ipcRenderer.invoke('desk:play', callId),

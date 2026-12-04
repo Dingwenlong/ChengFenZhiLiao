@@ -103,7 +103,7 @@ def render(row,values):
 
 
 def task_preview(db,queue_id,at=None):
-    task=db.execute("SELECT * FROM daily_queue WHERE id=? AND purpose='notice'",(queue_id,)).fetchone()
+    task=db.execute("SELECT * FROM daily_queue WHERE id=? AND purpose='notice' AND article_id IS NULL",(queue_id,)).fetchone()
     if not task: raise ValueError('通知任务不存在。')
     result=render(effective(db,task['notice_code'],at),json.loads(task['params_json']))
     return {**result,'queue_id':task['id'],'contact_id':task['contact_id'],'case_ref':task['case_ref'],'day':task['day']}
@@ -157,7 +157,7 @@ def schedule_rows(db,code,records,*,commit=False):
                 customer=db.execute('SELECT * FROM contacts WHERE phone=?',(phone,)).fetchone()
                 if not customer:raise ValueError('请先在客户资料中导入该手机号。')
                 if customer['name']:entry['label']=customer['name']+' · '+entry['label']
-                old=db.execute("SELECT * FROM daily_queue WHERE purpose='notice' AND contact_id=? AND notice_code=? AND case_ref=?",(customer['id'],code,ref)).fetchone()
+                old=db.execute("SELECT * FROM daily_queue WHERE purpose='notice' AND article_id IS NULL AND contact_id=? AND notice_code=? AND case_ref=?",(customer['id'],code,ref)).fetchone()
                 if old and old['status']!='queued':
                     entry['detail']='已开始／已处理，保留原记录';continue
                 if customer['permission']!='allowed' or not customer['evidence'].strip(): raise ValueError('缺少可用于通知的联系许可。')
@@ -302,7 +302,7 @@ class NoticeBook:
             c=db.execute('SELECT phone FROM contacts WHERE id=?',(contact_id,)).fetchone()
             if not c:raise ValueError('客户不存在。')
             if queue_id is not None:
-                old=db.execute("SELECT * FROM daily_queue WHERE id=? AND purpose='notice' AND contact_id=?",(queue_id,contact_id)).fetchone()
+                old=db.execute("SELECT * FROM daily_queue WHERE id=? AND purpose='notice' AND article_id IS NULL AND contact_id=?",(queue_id,contact_id)).fetchone()
                 if not old or old['status']!='queued' or (old['notice_code'],old['case_ref'])!=(code,case_ref):
                     raise ValueError('仅可修改原客户未开始的同一项通知。')
             ref=_string(case_ref) or uuid.uuid4().hex

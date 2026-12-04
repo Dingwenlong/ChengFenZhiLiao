@@ -8,6 +8,7 @@ const readline = require('node:readline');
 const { fileURLToPath } = require('node:url');
 
 const applicationTitle = '成分知了';
+const articleOperations = ['article_get','article_publish','article_disable','article_try','article_candidates','article_check','article_suggest','article_demo_start','article_demo_next'];
 const entry = path.join(__dirname, 'ui-dist', 'index.html');
 const exposed = new Set(['select_voice','voice_sample','prepare_notice_audio','notice_audio_event','confirm_sale','review_notice','publish_notice','notice_commit','schedule_notice','preview_notice','snapshot','activity','product_detail','search_contacts','preview','profile','permission','make_queue','start_call','hangup_call','unattended_start','unattended_stop','mark_dialed','mark_connected','consent','revoke','record_start','record_stop','bot_start','bot_stop','sdk_demo_turn','handoff','finish','call_detail','delete_media','devices','settings','process']);
 const templates = new Map([
@@ -115,8 +116,18 @@ function bindIpc(){
   });
   handler('window:close', () => { window.close(); });
   handler('desk:request',(op,args={})=>{
-    if (!exposed.has(op) || !args || typeof args!=='object' || Array.isArray(args) || Buffer.byteLength(JSON.stringify(args))>256*1024) throw new Error('请求类型或参数无效。');
+    if (!(exposed.has(op) || articleOperations.includes(op)) || !args || typeof args!=='object' || Array.isArray(args) || Buffer.byteLength(JSON.stringify(args))>256*1024) throw new Error('请求类型或参数无效。');
     return call(op,args);
+  });
+  handler('desk:import-article',async ()=>{
+    const picked=await dialog.showOpenDialog(window,{title:'上传文章',properties:['openFile'],
+      filters:[{name:'文章',extensions:['docx','txt','md','pdf']}]});
+    if (picked.canceled || picked.filePaths.length!==1) return null;
+    const file=picked.filePaths[0];
+    const stat=await fs.stat(file);
+    if (!stat.isFile() || !/\.(docx|txt|md|pdf)$/i.test(file) || stat.size>20*1024*1024)
+      throw Error('请选择 20 MB 以内的 Word、文本、Markdown 或 PDF 文章。');
+    return call('article_file',{path:file});
   });
   handler('desk:import',async (kind,context={})=>{
     if (!templates.has(kind)) throw new Error('文件类型无效。');

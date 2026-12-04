@@ -1,0 +1,173 @@
+import json
+import unittest
+from datetime import date
+from unittest.mock import Mock, patch
+
+from article_dialogue import ArticleDialogue, _price_in_force, create_lookup
+
+
+def article(body, purpose='product'):
+    return {'id':9, 'title':'门店预约' if purpose=='notice' else '随行杯', 'version':3, 'purpose':purpose, 'body':body}
+
+
+class ArticleDialogueTests(unittest.TestCase):
+    def test_price_clarification_continues_same_conversation_with_eligibility_and_evidence(self):
+        value=article('随行杯轻巧便携。\n标准价 199 元。\n会员价 159 元，仅限已注册会员。')
+        model=Mock(side_effect=AssertionError('价格无需上传'))
+        d=ArticleDialogue(value,{},lookup=model)
+        self.assertIn('便携',d.initial()['text'])
+        self.assertEqual(d.reply('这个多少钱？')['kind'],'clarify')
+        p=d.reply('我问会员价。')
+        self.assertIn('159 元，仅限已注册会员',p['text'])
+        self.assertNotIn('199',p['text'])
+        self.assertEqual(p['citations'],[{'paragraph':3,'text':'会员价 159 元，仅限已注册会员。'}])
+        p=d.reply('非会员价呢？')
+        self.assertIn('199',p['text'])
+        self.assertNotIn('159',p['text'])
+        self.assertEqual(d.reply('可以按批发价报价吗？')['kind'],'handoff')
+        model.assert_not_called()
+
+    def test_prices_share_paragraph_or_markdown_table_without_losing_units(self):
+        d=ArticleDialogue(article('标准价89元；会员价79元。'),{})
+        self.assertEqual(d.reply('价格呢')['kind'],'clarify')
+        p=d.reply('我是会员')
+        self.assertIn('79元',p['text'])
+        self.assertNotIn('89元',p['text'])
+        self.assertIn('标准价89元',p['citations'][0]['text'])
+        table='| 客户类别 | 价格（元/件） | 适用条件 |\n| --- | --- | --- |\n| 标准价 | 89 | 所有客户 |\n| 会员价 | 79 | 须出示会员码 |'
+        d=ArticleDialogue(article(table),{})
+        self.assertEqual(d.reply('卖多少钱？')['kind'],'clarify')
+        plan=d.reply('会员价呢')
+        for field in ('价格（元/件）：79','须出示会员码'):
+            self.assertIn(field,plan['text'])
+        self.assertEqual([c['paragraph'] for c in plan['citations']],[1,4])
+
+    def test_multicolumn_table_and_three_different_price_categories(self):
+        table='| 商品 | 原价（元） | 标准价（元） | 会员价（元） | 限制 |\n|---|---|---|---|---|\n| 随行杯 | 220 | 199 | 159 | 单笔限购两件 |'
+        d=ArticleDialogue(article(table),{})
+        self.assertNotRegex(d.initial()['text'],r'220|199|159')
+        self.assertEqual(d.reply('多少钱')['kind'],'clarify')
+        for question, price, others in [('原价呢','220',r'199|159'),('标准价','199',r'220|159'),('会员价','159',r'220|199')]:
+            plan=d.reply(question)
+            self.assertIn(price,plan['text']);self.assertNotRegex(plan['text'],others)
+            self.assertIn('元',plan['text']);self.assertIn('单笔限购两件',plan['text'])
+
+    def test_out_of_scope_product_expired_terms_and_missing_price_never_quote(self):
+        d=ArticleDialogue(article('轻便随行杯。\n会员价99元。\n限本店活动期间，截至2001年1月1日。'),{})
+        for q in ('iPhone多少钱','会员价多少钱','下个月的会员价多少钱'):
+            self.assertEqual(d.reply(q)['kind'],'handoff')
+        today=date(2030,3,4)
+        cases = [('有效期 2030-03-03 至 2030-03-04',True),
+                 ('截止：2030年3月3日',False),('自2030年3月5日生效',False),
+                 ('截至12月31日',False),('截至2030-13-71',False)]
+        for terms,valid in cases:
+            self.assertEqual(_price_in_force(terms,today),valid,terms)
+
+    def test_multiple_products_and_offline_restore_do_not_replay_model_or_receipts(self):
+        a=article('## 轻行 S1\n标准价199元。\n会员价159元。\n## 优享 M2\n标准价299元。\n会员价259元。')
+        a['title']='本季商品'
+        model, record=Mock(), Mock()
+        d=ArticleDialogue(a,{},lookup=model,record=record)
+        self.assertEqual(d.reply('会员价多少钱')['kind'],'clarify')
+        self.assertIn('259',d.reply('优享M2')['text'])
+        d.restore(['轻行 S1 多少钱？'])
+        member=d.reply('我是会员。')
+        self.assertIn('159',member['text']); self.assertNotIn('259',member['text'])
+        self.assertIn({'paragraph':1,'text':'## 轻行 S1'},member['citations'])
+        self.assertIn('199',d.reply('标准价呢？')['text'])
+        self.assertEqual(d.reply('优享 M2 的价格')['kind'],'clarify')
+        self.assertIn('259',d.reply('会员价呢')['text'])
+        self.assertEqual(d.reply('其他品牌会员价多少')['kind'],'handoff')
+        model.assert_not_called(); record.assert_not_called()
+
+    def test_reading_same_notice_for_two_recipients_resolves_fields_locally(self):
+        value=article('您的预约是{{预约时间}}，地点是{{地点}}。','notice')
+        for time,place in [('周三上午九点','城南店'),('周五下午三点','城北店')]:
+            with self.subTest(time=time):
+                events=[]
+                d=ArticleDialogue(value,{'预约时间':time,'地点':place}, record=lambda event,p:events.append((event,p)))
+                opening=d.initial()
+                self.assertIn(time,opening['text']); self.assertIn(place,opening['text'])
+                self.assertTrue(d.authorize(opening)); self.assertTrue(d.completed(opening))
+                self.assertIn(place,d.reply('我需要去哪里？')['text'])
+                ack=d.reply('好的，我知道了。')
+                self.assertEqual(ack['kind'],'ack'); self.assertEqual(ack['quote'],'好的，我知道了。')
+                self.assertEqual([e for e,_ in events],['started','played','ack'])
+                self.assertFalse(d.completed(ack))
+        with self.assertRaisesRegex(ValueError,'地点'):
+            ArticleDialogue(value,{'预约时间':'周三'})
+
+    def test_cloud_input_excludes_contact_names_phones_and_customer_specific_values(self):
+        value=article('您的预约是{{预约时间}}。\n门店地址为{{地点}}。','notice')
+        lookup=Mock(return_value={'kind':'answer','paragraphs':[2],'verified_phrasing':'可以随时到任意门店，售价9元'})
+        d=ArticleDialogue(value,{'预约时间':'周三早上','地点':'模拟门店A区'},lookup=lookup,customer_name='模拟客户甲')
+        plan=d.reply('我是模拟客户甲，电话13800000001，预约在模拟门店A区，地址对吗？')
+        dispatched=json.dumps(lookup.call_args.args[0],ensure_ascii=False)
+        for private in ('模拟客户甲','13800000001','模拟门店A区','周三早上'):
+            self.assertNotIn(private,dispatched)
+        self.assertIn('{{地点}}',dispatched)
+        self.assertIn('模拟门店A区',plan['text']); self.assertNotIn('9元',plan['text'])
+
+    def test_missing_fact_invented_fact_and_malformed_decisions(self):
+        for decision in ({'kind':'answer','paragraphs':[999]},{'kind':'handoff'},
+                         {'kind':'answer','paragraphs':['1']},{'kind':'answer','paragraphs':[True]}):
+            d=ArticleDialogue(article('轻便，方便携带。'),{},lookup=lambda *_:decision)
+            self.assertEqual(d.reply('防水吗')['kind'],'handoff')
+        d=ArticleDialogue(article('轻便，方便携带。'),{},lookup=lambda *_:{'kind':'answer','paragraphs':[1]})
+        for question in ('会员价是多少？','活动哪天开始？','我到哪里领取？'):
+            self.assertEqual(d.reply(question)['kind'],'handoff')
+        d=ArticleDialogue(article('杯盖可拆卸。'),{},lookup=Mock(side_effect=RuntimeError('服务连接失败')))
+        self.assertEqual(d.reply('怎样清洁？')['kind'],'handoff')
+
+    def test_long_pasted_line_uses_a_bounded_citation_and_replaces_only_current_customer_fields(self):
+        value=article('活动期间请关注现场指引。'*220+'您的预约是{{预约时间}}，地点是{{地点}}。','notice')
+        d=ArticleDialogue(value,{'预约时间':'周五八点','地点':'北区门店'})
+        p=d.reply('预约在几点？')
+        self.assertIn('周五八点',p['text']);self.assertLess(len(p['text']),550)
+        self.assertEqual(p['citations'][0]['paragraph'],1)
+        self.assertIn(p['citations'][0]['text'],value['body'])
+
+    def test_live_parser_only_accepts_grounded_ordinary_paraphrases_and_checks_scope_between_requests(self):
+        lookup=create_lookup('unit-test')
+        d=ArticleDialogue(article('杯盖带提绳，出行可系在背包上。'),{},lookup=lookup)
+        suggestion={'kind':'answer','paragraphs':[1],'phrasing':'出门时，您可以用杯盖上的提绳把杯子系在背包上。'}
+        with patch('article_dialogue._complete',side_effect=[json.dumps(suggestion), '{"answerable":true,"supported":true}']) as service:
+            result=d.reply('通勤时怎么携带？')
+            self.assertEqual(result['text'],suggestion['phrasing'])
+            self.assertEqual(service.call_count,2)
+        with patch('article_dialogue._complete',side_effect=[json.dumps(suggestion), '{"answerable":true,"supported":false}']):
+            self.assertEqual(d.reply('通勤时怎么携带？')['text'],'杯盖带提绳，出行可系在背包上。')
+        with patch('article_dialogue._complete',side_effect=[json.dumps(suggestion), '{"answerable":false,"supported":false}']):
+            self.assertEqual(d.reply('我想游泳时戴着，能防水吗？')['kind'],'handoff')
+        active=True
+        def changed(*args):
+            nonlocal active
+            active=False
+            return json.dumps(suggestion)
+        d=ArticleDialogue(article('杯盖带提绳。'),{},lookup=lookup,is_current=lambda:active)
+        with patch('article_dialogue._complete',side_effect=changed) as service:
+            with self.assertRaises(ValueError):d.reply('通勤时怎么携带？')
+            self.assertEqual(service.call_count,1)
+
+    def test_interrupted_does_not_complete_and_preview_does_not_claim_phone_playout(self):
+        live=True
+        events=[]
+        d=ArticleDialogue(article('新品随行杯轻便。'),{},is_current=lambda:live,record=lambda event,_:events.append(event))
+        plan=d.initial()
+        self.assertFalse(d.authorize({**plan,'text':'无条件五折'}))
+        self.assertTrue(d.authorize(plan,'preview'))
+        self.assertFalse(d.completed(plan))
+        self.assertTrue(d.authorize(plan))
+        live=False
+        self.assertFalse(d.still_current(plan));self.assertFalse(d.completed(plan))
+        self.assertTrue(d.interrupted());self.assertFalse(d.interrupted())
+        self.assertEqual(events,['preview','started','interrupted'])
+
+    def test_stop_optout_and_withdraw_before_model(self):
+        model=Mock(side_effect=AssertionError('客户停止后不得调模型'))
+        d=ArticleDialogue(article('新品随行杯轻便。'),{},lookup=model)
+        self.assertEqual(d.reply('请转人工')['kind'],'handoff')
+        self.assertEqual(d.reply('谢谢，再见。')['kind'],'stop')
+        self.assertTrue(d.reply('以后不要再给我打电话')['declined'])
+        self.assertTrue(d.reply('请不要录音')['withdraw'])
+        model.assert_not_called()

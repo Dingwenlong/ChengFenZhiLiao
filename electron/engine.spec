@@ -1,5 +1,5 @@
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_all, collect_dynamic_libs
+from PyInstaller.utils.hooks import collect_all, collect_dynamic_libs, copy_metadata
 
 project = Path(SPECPATH).resolve().parent
 datas, binaries, hidden = [], [], ['openpyxl']
@@ -10,11 +10,15 @@ for package in ('sounddevice', '_sounddevice_data'):
     hidden.extend(package_hidden)
 
 binaries.extend(collect_dynamic_libs('sherpa_onnx'))
+# Keep the document parsers' packaged copyright and third-party notices with the engine.
+for package in ('pdfplumber', 'pdfminer.six', 'cryptography', 'charset-normalizer', 'Pillow', 'defusedxml'):
+    datas.extend(copy_metadata(package))
 
 analysis = Analysis(
     [str(project / 'electron_service.py')], pathex=[str(project)],
     datas=datas, binaries=binaries, hiddenimports=hidden, hookspath=[],
-    hooksconfig={}, runtime_hooks=[], excludes=[], noarchive=False, optimize=0,
+    hooksconfig={}, runtime_hooks=[], excludes=['pdfplumber.display', 'pypdfium2', 'pypdfium2_raw'],
+    noarchive=False, optimize=0,
 )
 archive = PYZ(analysis.pure)
 exe = EXE(

@@ -52,8 +52,14 @@ def migrate_queue(db):
             db.execute('ALTER TABLE queue_upgrade RENAME TO daily_queue')
             if db.execute('PRAGMA foreign_key_check').fetchone():
                 raise ValueError('任务升级后发现无效关联，数据库已回滚。')
-        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS queue_product_day ON daily_queue(day,contact_id) WHERE purpose='product'")
-        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS queue_notice_case ON daily_queue(notice_code,contact_id,case_ref) WHERE purpose='notice'")
+        if 'article_id' not in {row[1] for row in db.execute('PRAGMA table_info(daily_queue)')}:
+            for column in ('article_id INTEGER','article_version INTEGER','article_batch_id INTEGER','article_basis TEXT'):
+                db.execute('ALTER TABLE daily_queue ADD COLUMN '+column)
+            db.execute('DROP INDEX IF EXISTS queue_product_day')
+            db.execute('DROP INDEX IF EXISTS queue_notice_case')
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS queue_product_day ON daily_queue(day,contact_id) WHERE purpose='product' AND article_id IS NULL")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS queue_notice_case ON daily_queue(notice_code,contact_id,case_ref) WHERE purpose='notice' AND article_id IS NULL")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS queue_article_day ON daily_queue(day,contact_id,article_id) WHERE article_id IS NOT NULL")
         db.execute('CREATE INDEX IF NOT EXISTS queue_by_contact_day ON daily_queue(contact_id,day)')
         db.execute('CREATE INDEX IF NOT EXISTS queue_day ON daily_queue(day,contact_id)')
         db.commit()

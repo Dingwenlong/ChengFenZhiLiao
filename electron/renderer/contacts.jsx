@@ -53,7 +53,7 @@ function ContactDetails({row, refreshToken, dialog, goPreview,refresh,notify}) {
   useEffect(() => {
     let current = true;
     setError('');
-    if(row.purpose==='notice')return;
+    if(row.article_id||row.purpose==='notice')return;
     request('preview', {contact_id:row.id}).then(value => {
       if (current) setPreview(value);
     }).catch(reason => {
@@ -84,14 +84,14 @@ function ContactDetails({row, refreshToken, dialog, goPreview,refresh,notify}) {
   return (
     <div className="contact-detail" id={'customer-detail-' + (row.queue_id||'c'+row.id)}>
       <div className="contact-permission-note"><strong>营销同意依据</strong><span>{row.evidence || '尚未登记'}</span></div>
-      {row.purpose==='notice' ? <NoticePreview row={row} refreshToken={refreshToken}/> : error ? <p role="alert">{error}</p> : preview ? <MatchDetails value={preview}/> : <p>正在读取初配资料…</p>}
+      {row.article_id ? <p>文章批次 · {row.article_title}　请在「现场」检查本批文章与客户资料后拨打。</p> : row.purpose==='notice' ? <NoticePreview row={row} refreshToken={refreshToken}/> : error ? <p role="alert">{error}</p> : preview ? <MatchDetails value={preview}/> : <p>正在读取初配资料…</p>}
       <div className="contact-detail-actions">
-        {row.purpose!=='notice'&&<Btn icon={NotebookPen} disabled={!preview} onClick={edit}>编辑初配资料</Btn>}
-        {row.purpose!=='notice'&&<Btn icon={MessageSquareText} onClick={() => goPreview(row.id)}>问答预演</Btn>}
+        {!row.article_id&&row.purpose!=='notice'&&<Btn icon={NotebookPen} disabled={!preview} onClick={edit}>编辑初配资料</Btn>}
+        {!row.article_id&&row.purpose!=='notice'&&<Btn icon={MessageSquareText} onClick={() => goPreview(row.id)}>问答预演</Btn>}
         <Btn icon={ShieldCheck} onClick={grant}>{row.permission === 'allowed' ? '更新同意依据' : '登记营销同意'}</Btn>
         <Btn icon={ShieldOff} disabled={row.permission === 'blocked'} onClick={block}>停止联系</Btn>
       </div>
-      <ScheduleNotice row={row} s={refreshToken} refresh={refresh} notify={notify}/>
+      {!row.article_id&&<ScheduleNotice row={row} s={refreshToken} refresh={refresh} notify={notify}/>}
     </div>
   );
 }
@@ -187,13 +187,13 @@ export default function Contacts({s, act, dialog, loadFile, template, goPreview,
                   <th scope="row">{row.name || '未填写姓名'}</th>
                   <td className="contact-digits">{mask(row.phone)}</td>
                   <td><Badge value={row.permission} text={permissions[row.permission]}/></td>
-                  <td>{row.purpose==='notice'?<><strong>客户通知</strong><small className="case-label">{row.notice_name||row.notice_code} · {row.case_ref}</small></>:row.queue_id?'产品推荐':'—'}</td>
+                  <td>{row.article_id?<><strong>{row.purpose==='notice'?'消息通知':'产品介绍'}</strong><small className="case-label">{row.article_title}</small></>:row.purpose==='notice'?<><strong>客户通知</strong><small className="case-label">{row.notice_name||row.notice_code} · {row.case_ref}</small></>:row.queue_id?'产品推荐':'—'}</td>
                   <td className="contact-digits">{row.scheduled_day || '未安排'}</td>
                   <td>{row.queue_status ? <Badge value={row.queue_status} text={row.queue_status === 'queued' && row.scheduled_day < s.date ? '当日未拨' : states[row.queue_status]}/> : '—'}</td>
                   <td><div className="contact-row-actions">
                     <button className="text-btn" aria-expanded={open} aria-controls={open ? 'customer-detail-' + (row.queue_id||'c'+row.id) : undefined}
                       onClick={() => setExpanded(open ? null : rowKey)}>{open ? '收起' : '详情'}{open ? <ChevronDown/> : <ChevronRight/>}</button>
-                    {current ? <Btn kind="quiet" onClick={() => go('live')}>回到现场</Btn> : callable &&
+                    {current ? <Btn kind="quiet" onClick={() => go('live')}>回到现场</Btn> : callable && row.article_id ? <Btn kind="quiet" onClick={()=>go('live')}>批次拨打</Btn> : callable &&
                       <Btn icon={PhoneCall} disabled={!!s.active || preparing} onClick={() => start(row)}>拨打</Btn>}
                   </div></td>
                 </tr>
