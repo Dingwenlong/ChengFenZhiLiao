@@ -1,0 +1,34 @@
+/* 设置页：把"是否就绪 / 是否必填 / 密钥状态 / 是否有未保存改动"直接显示出来。 */
+.settings-overview{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px;flex:0 0 auto}
+.settings-chip{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--line);background:var(--surface);border-radius:999px;padding:6px 13px;font-size:13px;line-height:1.4;text-align:left;transition:background .16s,border-color .16s}
+.settings-chip:hover{background:#f1f1f1;border-color:#c4c4c4}
+.settings-chip i{width:8px;height:8px;border-radius:50%;background:#2f2f2f;flex:none}
+.settings-chip.warn i{background:transparent;border:1.6px solid #8c8c8c}
+.settings-chip b{font-weight:600;white-space:nowrap}
+.settings-chip small{color:var(--muted);white-space:nowrap}
+
+.save-bar{display:flex;align-items:center;gap:10px}
+.dirty-flag{font-size:12px;color:#6b4e00;background:#fff5d6;border:1px solid #e8d49b;border-radius:999px;padding:4px 11px;white-space:nowrap}
+
+.settings-grid .setting-block{scroll-margin-top:14px}
+.settings-grid .field>span{display:flex;align-items:center;flex-wrap:wrap;gap:2px}
+.settings-grid .field small{line-height:1.55;color:#585858}
+.tag{font-style:normal;font-size:11px;font-weight:500;border-radius:4px;padding:1px 6px;margin-left:8px;border:1px solid #d8d8d8;color:#6a6a6a;background:#f6f6f6;white-space:nowrap}
+.tag.req{color:#111;border-color:#b9b9b9;background:#ececec}
+
+.key-status{display:inline-flex;align-items:center;gap:5px;margin-left:8px;font-size:11px;font-weight:500;color:var(--muted);white-space:nowrap}
+.key-status i{width:7px;height:7px;border-radius:50%;background:#2f2f2f;flex:none}
+.key-status.missing i{background:transparent;border:1.5px solid #8c8c8c}
+.key-input{position:relative;display:flex;align-items:center}
+.key-input input{flex:1;min-width:0;padding-right:38px}
+.key-toggle{position:absolute;right:5px;display:grid;place-items:center;width:28px;height:28px;border-radius:5px;color:#666}
+.key-toggle:hover{background:#efefef;color:#111}
+
+@media(max-width:775px){
+  .settings-chip small{display:none}
+  .save-bar{flex-wrap:wrap;justify-content:flex-end}
+}
+@media(forced-colors:active){
+  .settings-chip,.dirty-flag,.tag{border-color:CanvasText}
+  .settings-chip i,.key-status i{forced-color-adjust:auto;border:1px solid CanvasText}
+}
