@@ -1,0 +1,31 @@
+/* 模拟通话：应用内语音对话，无需真实手机通话。 */
+.sim-call{display:flex;flex-direction:column;gap:14px;min-height:0;flex:1 1 0;max-width:980px;margin-inline:auto;width:100%}
+.sim-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+.sim-head h2{font-size:clamp(20px,1.8vw,26px);letter-spacing:-.02em}
+.sim-head p{color:var(--muted);font-size:13px;margin-top:4px}
+.sim-phase{flex:none;border:1px solid var(--line);border-radius:999px;padding:5px 13px;font-size:12px;background:var(--surface);white-space:nowrap}
+.sim-phase.phase-ringing{border-color:#b9b9b9;font-weight:600}
+.sim-phase.phase-speaking{border-color:#8f8f8f;font-weight:600}
+.sim-phase.phase-ended{color:var(--muted)}
+.sim-setup{display:grid;gap:4px;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:18px 20px}
+.sim-actions{display:flex;gap:10px;margin-top:8px}
+.sim-thread{flex:1 1 0;min-height:180px;overflow:auto;overscroll-behavior:contain;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:14px 16px}
+.sim-thread article{border-left:2px solid #d2d2d2;padding:6px 10px;margin-bottom:10px}
+.sim-thread article.customer{border-left-color:#4a4a4a}
+.sim-question{font-size:13px;color:#4f4f4f;margin-bottom:4px}
+.sim-answer{font-size:14px;line-height:1.65;overflow-wrap:anywhere}
+.sim-thread small{display:block;margin-top:4px;font-size:11px;color:var(--muted)}
+.sim-empty{color:var(--muted);font-size:13px;padding:18px 4px}
+.sim-ended{border-left:2px solid #8f8f8f;background:#f1f1f1;padding:9px 12px;font-size:13px}
+.sim-heard{font-size:12px;color:var(--muted)}
+.sim-controls{display:flex;align-items:center;flex-wrap:wrap;gap:9px}
+.sim-say{display:flex;align-items:center;gap:8px;flex:1 1 260px;min-width:0}
+.sim-say input{flex:1;min-width:0}
+.sim-error{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:600;color:#333}
+@media(max-width:720px){
+  .sim-head{flex-direction:column}
+  .sim-controls .btn{flex:1 1 auto}
+}
+@media(forced-colors:active){
+  .sim-phase,.sim-thread,.sim-setup,.sim-ended{border-color:CanvasText}
+}

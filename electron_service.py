@@ -14,6 +14,7 @@ from pathlib import Path
 import android_phone
 import portable_config
 import auto_calls
+import sim_call
 from article_book import ArticleBook, extract_file, suggest_purpose
 from article_dialogue import ArticleDialogue, create_lookup
 from article_runs import ArticleRuns, current_task
@@ -130,6 +131,8 @@ class Service:
         if not self.portable.get('rtc_app_key') and os.getenv('VOLC_RTC_APP_ID') and self.config['rtc_app_id']!=os.getenv('VOLC_RTC_APP_ID'):
             self.config['rtc_app_key']=''
         self.active = self.serial = self.rec = self.bot = self.rtc_session = None
+        self.sim = None
+        self.sim_recognizer = None
         self.voice_phase = None
         self.voice_token = None
         self.sdk_worker = self.sdk_dialogue = None
@@ -312,7 +315,8 @@ class Service:
                 'calls': calls, 'products': products, 'catalog': self.catalog.counts(),
                 'active': self._current() if self.active else None, 'recording': bool(self.rec),
                 'bot': bool(self.bot and self.bot.running), 'busy': bool(self.processing), 'processing': sorted(self.processing),
-                'disposition': self.disposition, 'settings': self._private_settings(), 'data_dir': str(self.folder), 'recovered': self.recovered}
+                'disposition': self.disposition, 'settings': self._private_settings(), 'data_dir': str(self.folder), 'recovered': self.recovered,
+                'sim': self.sim.snapshot() if self.sim else None}
 
     def op_import_file(self, kind, path):
         importers = {'contacts': self.db.import_file, 'products': self.catalog.import_products,
@@ -1079,6 +1083,78 @@ class Service:
         if saved: self._wav(saved,must_exist=False).unlink(missing_ok=True)
         self.db.delete_call_data(ident);return True
 
+    # ---- simulated call (no phone line) -------------------------------
+    def _sim_guard(self):
+        if self.closed: raise ValueError('工作台已关闭。')
+        if self.active is not None or self.batch:
+            raise ValueError('请先结束当前通话或停止无人值守，再使用模拟通话。')
+
+    def _sim(self):
+        if self.sim is None:
+            raise ValueError('请先发起一通模拟来电。')
+        return self.sim
+
+    def _sim_recognizer(self):
+        if self.sim_recognizer is None:
+            import local_asr
+            self.sim_recognizer = local_asr.load_recognizer()
+        return self.sim_recognizer
+
+    def op_sim_incoming(self, article_id, params=None, customer_name=''):
+        self._sim_guard()
+        article = self.articles.get(positive(article_id))
+        if not article['enabled']:
+            raise ValueError('请选择已启用的文章。')
+        params = {} if params is None else params
+        if not isinstance(params, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in params.items()):
+            raise ValueError('模拟客户字段格式无效。')
+        name = (customer_name or '').strip()
+        if len(name) > 40:
+            raise ValueError('模拟客户称呼请控制在 40 字以内。')
+        key = '' if self.demo_model else self.config['ark_key']
+        self.sim = sim_call.SimCall(
+            article, params, customer_name=name, voice_id=self.voice_id, voice_provider=self.voice_provider,
+            voice_key=self.config['fish_key'], lookup=create_lookup(key) if key else None,
+            recognize=self._sim_recognizer, is_current=lambda: self._sim_article_current(article),
+            log=self.db.log, notify=self.notify)
+        self.db.log('call', f'模拟来电已创建：{article["title"]}')
+        return self.sim.snapshot()
+
+    def _sim_article_current(self, article):
+        try:
+            latest = self.articles.get(article['id'])
+        except Exception:
+            return False
+        return latest['enabled'] and latest['version'] == article['version']
+
+    def op_sim_answer(self):
+        self._sim_guard()
+        return self._sim().answer()
+
+    def op_sim_utter(self, text):
+        self._sim_guard()
+        return self._sim().utter(text)
+
+    def op_sim_utter_audio(self, pcm, rate=sim_call.RATE):
+        self._sim_guard()
+        return self._sim().utter_audio(pcm, rate)
+
+    def op_sim_playback(self, token, event):
+        self._sim_guard()
+        return self._sim().playback(token, event)
+
+    def op_sim_hangup(self, side='agent'):
+        self._sim_guard()
+        return self._sim().hangup(side)
+
+    def op_sim_state(self):
+        return self.sim.snapshot() if self.sim else None
+
+    def op_sim_reset(self):
+        self._sim_guard()
+        self.sim = None
+        return True
+
     def op_devices(self):
         record=[];inputs=[];outputs=[];notes=[]
         try: record=devices()
@@ -1203,6 +1279,7 @@ class Service:
         if self.active and not force:raise ValueError('请先结束并保存当前通话。')
         if self.batch:self.op_unattended_stop()
         self.op_bot_stop()
+        self.sim=None
         if self.active:
             if self.handset:self.handset.stop.set()
             try:self.op_record_stop()

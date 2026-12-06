@@ -10,7 +10,11 @@ const { fileURLToPath } = require('node:url');
 const applicationTitle = '成分知了';
 const articleOperations = ['article_get','article_publish','article_disable','article_try','article_candidates','article_check','article_suggest','article_demo_start','article_demo_next'];
 const entry = path.join(__dirname, 'ui-dist', 'index.html');
-const exposed = new Set(['select_voice','voice_sample','prepare_notice_audio','notice_audio_event','confirm_sale','review_notice','publish_notice','notice_commit','schedule_notice','preview_notice','snapshot','activity','product_detail','search_contacts','preview','profile','permission','make_queue','start_call','hangup_call','unattended_start','unattended_stop','mark_dialed','mark_connected','consent','revoke','record_start','record_stop','bot_start','bot_stop','sdk_demo_turn','handoff','finish','call_detail','delete_media','devices','settings','process']);
+const exposed = new Set(['select_voice','voice_sample','prepare_notice_audio','notice_audio_event','confirm_sale','review_notice','publish_notice','notice_commit','schedule_notice','preview_notice','snapshot','activity','product_detail','search_contacts','preview','profile','permission','make_queue','start_call','hangup_call','unattended_start','unattended_stop','mark_dialed','mark_connected','consent','revoke','record_start','record_stop','bot_start','bot_stop','sdk_demo_turn','handoff','finish','call_detail','delete_media','devices','settings','process','sim_incoming','sim_answer','sim_utter','sim_utter_audio','sim_playback','sim_hangup','sim_state','sim_reset']);
+// A captured utterance is base64 PCM, so the simulated call carries a larger payload than ordinary requests.
+const AUDIO_OPS = new Set(['sim_utter_audio']);
+const MAX_PAYLOAD = 256 * 1024;
+const MAX_AUDIO_PAYLOAD = 4 * 1024 * 1024;
 const templates = new Map([
   ['notices',['通知话术模板','通知编号,版本,名称,通知正文,问题,审核答复,来源,有效起始,有效截止,状态']],
   ['notice_cases',['通知名单模板','手机号,排期,业务事项号']],
@@ -116,7 +120,8 @@ function bindIpc(){
   });
   handler('window:close', () => { window.close(); });
   handler('desk:request',(op,args={})=>{
-    if (!(exposed.has(op) || articleOperations.includes(op)) || !args || typeof args!=='object' || Array.isArray(args) || Buffer.byteLength(JSON.stringify(args))>256*1024) throw new Error('请求类型或参数无效。');
+    const limit = AUDIO_OPS.has(op) ? MAX_AUDIO_PAYLOAD : MAX_PAYLOAD;
+    if (!(exposed.has(op) || articleOperations.includes(op)) || !args || typeof args!=='object' || Array.isArray(args) || Buffer.byteLength(JSON.stringify(args))>limit) throw new Error('请求类型或参数无效。');
     return call(op,args);
   });
   handler('desk:import-article',async ()=>{
