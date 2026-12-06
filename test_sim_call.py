@@ -1,6 +1,7 @@
 import base64
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from electron_service import Service
@@ -232,3 +233,25 @@ class SimCallServiceTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SimCallVoiceTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.s = Service(Path(tmp.name))
+        self.addCleanup(lambda: self.s.op_shutdown(force=True) if not self.s.closed else None)
+        created = self.s.call('article_publish', {
+            'title': '随行杯', 'body': '随行杯轻巧便携。\n标准价 199 元。\n会员价 159 元，仅限已注册会员。',
+            'purpose': 'product', 'source': '测试'})
+        self.article_id = created['id']
+
+    def test_voice_input_reaches_the_recogniser_through_the_service(self):
+        with patch('local_asr.load_recognizer', return_value=lambda pcm: '这个多少钱？') as load:
+            self.s.call('sim_incoming', {'article_id': self.article_id})
+            self.s.call('sim_answer', {})
+            pcm = base64.b64encode(b'\x01\x00' * (RATE // 2)).decode('ascii')
+            turn = self.s.call('sim_utter_audio', {'pcm': pcm, 'rate': RATE})
+            self.assertEqual(turn['turns'][-1]['heard'], '这个多少钱？')
+            self.assertEqual(turn['turns'][-1]['question'], '这个多少钱？')
+            load.assert_called_once()

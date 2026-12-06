@@ -1103,6 +1103,9 @@ class Service:
             self.sim_recognizer = local_asr.load_recognizer()
         return self.sim_recognizer
 
+    def _sim_recognize(self, pcm):
+        return self._sim_recognizer()(pcm)
+
     def op_sim_incoming(self, article_id, params=None, customer_name=''):
         self._sim_guard()
         article = self.articles.get(positive(article_id))
@@ -1118,7 +1121,7 @@ class Service:
         self.sim = sim_call.SimCall(
             article, params, customer_name=name, voice_id=self.voice_id, voice_provider=self.voice_provider,
             voice_key=self.config['fish_key'], lookup=create_lookup(key) if key else None,
-            recognize=self._sim_recognizer, is_current=lambda: self._sim_article_current(article),
+            recognize=self._sim_recognize, is_current=lambda: self._sim_article_current(article),
             log=self.db.log, notify=self.notify)
         self.db.log('call', f'模拟来电已创建：{article["title"]}')
         return self.sim.snapshot()
