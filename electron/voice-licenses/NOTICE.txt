@@ -1,13 +1,12 @@
 Offline Mandarin speech in ChengFenZhiLiao
 
-Icefall VITS AISHELL-3 model, converted and distributed by the k2-fsa project.
-Model card and Apache-2.0 license declaration:
-https://huggingface.co/csukuangfj/icefall-tts-aishell3-vits-low-2024-04-06
-Training corpus: AISHELL-3, Beijing Shell Shell Technology Co., Ltd., Apache-2.0.
-https://www.openslr.org/93/
+MeloTTS Chinese+English VITS model, converted and distributed by the k2-fsa project.
+Original model and MIT license: https://github.com/myshell-ai/MeloTTS
+Converted package: https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-melo-tts-zh_en.tar.bz2
+The package carries its own LICENSE file (MIT, Copyright (c) 2024 MyShell.ai).
+The Chinese model contains a single female speaker, so every offline profile uses it.
 sherpa-onnx runtime, k2-fsa contributors, Apache-2.0.
 https://github.com/k2-fsa/sherpa-onnx
-The profiles select different original speaker embeddings from the same model.
 
 Offline Mandarin recognition uses k2-fsa's sherpa-onnx streaming Zipformer
 small CTC Chinese model (2025-04-01, int8). Model card and Apache-2.0 declaration:

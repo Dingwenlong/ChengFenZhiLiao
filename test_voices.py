@@ -28,7 +28,7 @@ class VoiceTests(unittest.TestCase):
                 stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env)
             timeout=threading.Timer(25,process.kill);timeout.start()
             try:
-                process.stdin.write(b'{"id":1,"op":"voice_sample","args":{"voice_id":"linche"}}\n');process.stdin.flush()
+                process.stdin.write(b'{"id":1,"op":"voice_sample","args":{"voice_id":"qinghe"}}\n');process.stdin.flush()
                 response=json.loads(process.stdout.readline());self.assertTrue(response['ok'],response.get('error'))
                 self.assertGreater(len(response['result']['pcm']),16000)
             finally:
@@ -38,8 +38,25 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(voices._spoken_mandarin('S1，09:30，￥98.50，优惠10%。'),
                          '艾丝1,9点30分,98.50元,优惠百分之10。')
 
+    def test_mixed_text_keeps_letters_and_digits_for_the_melo_frontend(self):
+        self.assertEqual(voices._spoken_mixed('S1，09:30，￥98.50，优惠10%。'),
+                         'S1,09:30,98.50元,优惠10%。')
+
+    def test_every_profile_has_a_cloud_reference_and_the_offline_map_matches_the_model(self):
+        ids={v.id for v in voices.ROSTER}
+        self.assertEqual(len({v.fish_id for v in voices.ROSTER}),5)
+        self.assertEqual(set(voices.LOCAL_SPEAKERS['aishell3']),ids)
+        self.assertEqual(set(voices.LOCAL_SPEAKERS['melo']),{'qinghe'})
+        self.assertEqual(voices.DEFAULT,'qinghe')
+        self.assertEqual({v['id'] for v in voices.public_roster() if v['local']},voices.local_voices())
+
+    def test_a_profile_the_installed_model_cannot_speak_is_refused_locally(self):
+        with self.assertRaisesRegex(ValueError,'仅支持 Fish Audio'):
+            voices.synthesize('你好。',16000,'linche','local')
+        with self.assertRaisesRegex(ValueError,'语速无效'):
+            voices.synthesize('你好。',16000,'qinghe','local',speed=9)
+
     def test_five_distinct_references_use_official_protocol_and_mono_pcm(self):
-        self.assertEqual(len({v.local_speaker for v in voices.ROSTER}),5)
         ids=set()
         with patch('urllib.request.build_opener') as transport:
             for v in voices.ROSTER:

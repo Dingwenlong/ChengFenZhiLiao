@@ -123,6 +123,9 @@ class Service:
             self.config.update(inference_provider='openai',audio_transport='local',rtc_app_id='',rtc_app_key='',ark_key='')
         self.voice_id=saved['voice_id'] if saved and saved['voice_id'] in voices.BY_ID else voices.DEFAULT
         self.voice_provider=saved['provider'] if saved and not self.demo_model and saved['provider'] in voices.PROVIDERS else 'local'
+        if self.voice_provider=='local' and self.voice_id not in voices.local_voices():
+            # The installed offline model may not carry this profile; keep a voice that can actually speak.
+            self.voice_id=voices.DEFAULT
         if self.portable:
             self.config.update({k:v for k,v in self.portable.items() if k in self.config})
             self.voice_id=self.portable.get('voice_id',self.voice_id)

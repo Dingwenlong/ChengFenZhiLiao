@@ -8,10 +8,10 @@ import urllib.request
 from pathlib import Path
 
 
-MODEL = 'vits-icefall-zh-aishell3'
+MODEL = 'vits-melo-tts-zh_en'
 URL = f'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/{MODEL}.tar.bz2'
-SHA256 = 'ab468db3a3308cdd861495e0db2f25d79418a0c00639f74944c7cdf5dd8c6ec1'
-FILES = ('model.onnx','tokens.txt','lexicon.txt','phone.fst','date.fst','number.fst','speakers.txt')
+SHA256 = 'e58351ed7149f290a54534538badd4077cdbe6fddc964b24d0bee870415d1514'
+FILES = ('model.onnx','tokens.txt','lexicon.txt','phone.fst','date.fst','number.fst','new_heteronym.fst')
 ASR_MODEL = 'sherpa-onnx-streaming-zipformer-small-ctc-zh-int8-2025-04-01'
 ASR_URL = f'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{ASR_MODEL}.tar.bz2'
 ASR_SHA256 = 'b3b309f7ce4a737195fcc6963ea19b0653a7d3401580af5ae0d3e284cbb71f0b'

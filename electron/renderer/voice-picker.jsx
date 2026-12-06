@@ -63,12 +63,14 @@ export default function VoicePicker({roster,selected,provider,locked,refresh}) {
     </button>
     {open&&<div className="voice-options" role="group" aria-label="选择数字人">
       <div className="voice-menu-head"><strong>选择数字人</strong><span>{provider==='fish'?'Fish Audio':'本机音色'}</span></div>
-      {roster.map(v=><div className={'voice-option '+(v.id===selected?'chosen':'')} key={v.id}>
-        <button type="button" className="voice-choice" aria-label={'选用'+v.name} aria-pressed={v.id===selected} disabled={saving} onClick={()=>choose(v.id)}>
-          <img src={portrait(v.id)} alt=""/><span><b>{v.name}</b><small>{v.tone}</small></span>{v.id===selected&&<Check size={14}/>}
+      {roster.map(v=>{
+        const cloudOnly=provider!=='fish'&&v.local===false;
+        return <div className={'voice-option '+(v.id===selected?'chosen':'')} key={v.id}>
+        <button type="button" className="voice-choice" aria-label={'选用'+v.name} aria-pressed={v.id===selected} disabled={saving||cloudOnly} title={cloudOnly?'该音色仅支持 Fish Audio 云端合成':''} onClick={()=>choose(v.id)}>
+          <img src={portrait(v.id)} alt=""/><span><b>{v.name}</b><small>{v.tone}{cloudOnly?' · 仅云端':''}</small></span>{v.id===selected&&<Check size={14}/>}
         </button>
-        <button type="button" className="voice-listen" title={playing===v.id?'停止试听':'试听'+v.name} aria-label={(playing===v.id?'停止试听':'试听')+v.name} onClick={()=>listen(v.id)}>{playing===v.id?<Square size={14}/>:<Volume2 size={16}/>}</button>
-      </div>)}
+        <button type="button" className="voice-listen" title={playing===v.id?'停止试听':'试听'+v.name} aria-label={(playing===v.id?'停止试听':'试听')+v.name} disabled={cloudOnly} onClick={()=>listen(v.id)}>{playing===v.id?<Square size={14}/>:<Volume2 size={16}/>}</button>
+      </div>})}
       {error&&<p role="alert">{error}</p>}
     </div>}
   </div>;
