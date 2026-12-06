@@ -24,9 +24,13 @@ PRICE_LABELS = {
     '活动价':r'活动价|促销价|限时价|优惠价',
 }
 RESTRICTED_PRICE = re.compile(r'打.{0,3}折|折上折|便宜点|最低价|少收|特殊折扣|批发|批量|团购|总价|加起来|一共|差多少|续费|将来|下个月|明年|能按|能算|包邮|免运费')
-TIME_QUESTION = re.compile(r'几点|几号|哪[天地]|哪一[天日]|什么时候|什么时间|何时|哪天|日期|多久|时间')
+SCHEDULE_QUESTION = re.compile(r'几点|几号|哪[天地]|哪一[天日]|什么时候|什么时间|何时|哪天|日期|时间')
+# “多久” asks for a duration, not for a clock time or a calendar date.
+DURATION_QUESTION = re.compile(r'多久|多长时间|多少(?:个?小时|分钟|秒|天|周|个?月|年)')
 PLACE_QUESTION = re.compile(r'地址|地点|哪里|哪儿|在哪|哪家店|怎么走')
+DURATION = r'(?:\d+(?:\.\d+)?|[零一二三四五六七八九十百千两半]+)\s*(?:个?小时|分钟|秒|天|周|个?月|年)'
 TIME_FACT = re.compile(r'时间|日期|截止|\d{1,2}(?:月|[：:]\d{2}|点|日|号)|星期|周[一二三四五六日天]')
+DURATION_FACT = re.compile(DURATION)
 PLACE_FACT = re.compile(r'地点|地址|场地|所在位置|位于|门店|[路街巷]\s*\d+')
 CONDITION = re.compile(r'限于|限[本新老会购]|仅|只适用|须|需出示|凭|有效期|截止|截至|生效日|不适用|不含|不可|不叠加|前提|条件|活动时间')
 _DATE = r'(\d{4})[年./-](\d{1,2})[月./-](\d{1,2})日?'
@@ -398,7 +402,9 @@ class ArticleDialogue:
         self.price_subject = ''
         self.pending_tier = None
         topics = []
-        if TIME_QUESTION.search(phrase):
+        if DURATION_QUESTION.search(phrase):
+            topics.append(DURATION_FACT)
+        elif SCHEDULE_QUESTION.search(phrase):
             topics.append(TIME_FACT)
         if PLACE_QUESTION.search(phrase):
             topics.append(PLACE_FACT)

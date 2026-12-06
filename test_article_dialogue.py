@@ -171,3 +171,18 @@ class ArticleDialogueTests(unittest.TestCase):
         self.assertTrue(d.reply('以后不要再给我打电话')['declined'])
         self.assertTrue(d.reply('请不要录音')['withdraw'])
         model.assert_not_called()
+
+    def test_duration_questions_are_answered_while_schedule_questions_still_hand_off(self):
+        body='保温杯采用双层真空不锈钢，保温可达 12 小时。\n标准价 259 元。\n整机质保两年，人为损坏除外。'
+        model=Mock(return_value={'kind':'answer','paragraphs':[1]})
+        d=ArticleDialogue(article(body),{},lookup=model)
+        self.assertEqual(d.reply('保温多久？')['kind'],'answer')
+        self.assertIn('12 小时',d.reply('能保温多长时间？')['text'])
+        self.assertEqual(d.reply('质保多久？')['kind'],'answer')
+        # A clock time or a calendar date is still required for a schedule question.
+        self.assertEqual(d.reply('几点开门？')['kind'],'handoff')
+        self.assertEqual(d.reply('什么时候发货？')['kind'],'handoff')
+        self.assertEqual(d.reply('门店地址在哪？')['kind'],'handoff')
+        offline=ArticleDialogue(article(body),{})
+        self.assertIn('12 小时',offline.reply('保温多久？')['text'])
+        self.assertEqual(offline.reply('几点开门？')['kind'],'handoff')
