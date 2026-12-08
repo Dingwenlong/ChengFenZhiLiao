@@ -1,9 +1,9 @@
 import React, {Fragment, useEffect, useRef, useState} from 'react';
-import {CalendarDays, ChevronDown, ChevronLeft, ChevronRight, FileDown, History, Search, ShieldCheck, ShieldOff, UserRound, UserRoundPlus} from 'lucide-react';
-import {Badge, Btn, Empty, Field, mask, permissions, readError, request, states} from './shared';
+import {CalendarDays, ChevronDown, ChevronLeft, ChevronRight, FileDown, History, Search, ShieldOff, UserRound, UserRoundPlus} from 'lucide-react';
+import {Badge, Btn, Empty, Field, mask, readError, request, states} from './shared';
 import './contacts.css';
 
-export const emptyContactSearch = {keyword:'', day:'', permission:'', status:''};
+export const emptyContactSearch = {keyword:'', day:'', status:''};
 const pageSize = 25;
 
 function localDay() {
@@ -24,12 +24,6 @@ function ContactFilters({draft, setDraft, search}) {
       <Field label="排期">
         <input type="date" value={draft.day} onChange={e => change('day', e.target.value)}/>
       </Field>
-      <Field label="联系许可">
-        <select value={draft.permission} onChange={e => change('permission', e.target.value)}>
-          <option value="">全部许可</option>
-          {Object.entries(permissions).map(([key, text]) => <option key={key} value={key}>{text}</option>)}
-        </select>
-      </Field>
       <Field label="名单状态">
         <select value={draft.status} onChange={e => change('status', e.target.value)}>
           <option value="">全部状态</option>
@@ -46,23 +40,16 @@ function ContactFilters({draft, setDraft, search}) {
 }
 
 function ContactDetails({row, dialog, showHistory}) {
-  const grant = () => dialog({
-    title:'登记营销同意', hint:'为' + (row.name || '这位客户') + '登记已取得的新品营销电话许可。',
-    fields:[{key:'evidence', label:'同意来源与适用范围', type:'area', required:true,
-      note:'填写同意时间、渠道、可核验凭证及产品范围。'}],
-    submit:v => request('permission', {contact_id:row.id, permission:'allowed', evidence:v.evidence.trim()}),
-  });
   const block = () => dialog({
-    title:'停止后续营销联系', hint:'将从待拨名单中移除这位客户。', danger:true, confirm:'停止联系',
-    submit:() => request('permission', {contact_id:row.id, permission:'blocked', evidence:'操作员登记停止新品营销联系'}),
+    title:'停止后续联系', hint:'将从待拨名单中移除这位客户，后续批次不再拨打。', danger:true, confirm:'停止联系',
+    submit:() => request('permission', {contact_id:row.id, permission:'blocked', evidence:'操作员登记停止联系'}),
   });
   return (
     <div className="contact-detail" id={'customer-detail-' + (row.queue_id||'c'+row.id)}>
-      <div className="contact-permission-note"><strong>营销同意依据</strong><span>{row.evidence || '尚未登记'}</span></div>
+      {row.permission === 'blocked' && <div className="contact-permission-note"><strong>状态说明</strong><span>已停止联系（后续批次不再拨打）</span></div>}
       {row.article_id && <p>文章批次 · {row.article_title}</p>}
       <div className="contact-detail-actions">
         <Btn icon={History} onClick={()=>showHistory(row)}>查看通话记录</Btn>
-        <Btn icon={ShieldCheck} onClick={grant}>{row.permission === 'allowed' ? '更新同意依据' : '登记营销同意'}</Btn>
         <Btn icon={ShieldOff} disabled={row.permission === 'blocked'} onClick={block}>停止联系</Btn>
       </div>
     </div>
@@ -112,7 +99,7 @@ export default function Contacts({s, dialog, importContacts, saveContactTemplate
       </div>
       <div className="contact-table-scroll" ref={scrollBox} tabIndex={0} role="region" aria-label="客户列表">
         <table className="contact-table" aria-label="客户资料" aria-busy={!ready}>
-          <thead><tr>{['客户姓名','手机号','联系许可','用途／事项','排期','名单状态','操作'].map(title => <th key={title} scope="col">{title}</th>)}</tr></thead>
+          <thead><tr>{['客户姓名','手机号','用途／事项','排期','名单状态','操作'].map(title => <th key={title} scope="col">{title}</th>)}</tr></thead>
           <tbody>{visible.map(row => {
             const rowKey = row.queue_id ? 'q'+row.queue_id : 'c'+row.id;
             const open = expanded === rowKey;
@@ -123,17 +110,16 @@ export default function Contacts({s, dialog, importContacts, saveContactTemplate
                 <tr className={open ? 'contact-row expanded' : 'contact-row'}>
                   <th scope="row">{row.name || '未填写姓名'}</th>
                   <td className="contact-digits">{mask(row.phone)}</td>
-                  <td><Badge value={row.permission} text={permissions[row.permission]}/></td>
                   <td>{row.article_id?<><strong>{row.purpose==='notice'?'消息通知':'产品介绍'}</strong><small className="case-label">{row.article_title}</small></>:'—'}</td>
                   <td className="contact-digits">{row.scheduled_day || '未安排'}</td>
-                  <td>{row.queue_status ? <Badge value={row.queue_status} text={row.queue_status === 'queued' && row.scheduled_day < s.date ? '当日未拨' : states[row.queue_status]}/> : '—'}</td>
+                  <td>{row.queue_status ? <Badge value={row.queue_status} text={row.queue_status === 'queued' && row.scheduled_day < s.date ? '当日未拨' : states[row.queue_status]}/> : row.permission === 'blocked' ? <Badge value="blocked" text="已停止联系"/> : '—'}</td>
                   <td><div className="contact-row-actions">
                     <button className="text-btn" aria-expanded={open} aria-controls={open ? 'customer-detail-' + (row.queue_id||'c'+row.id) : undefined}
                       onClick={() => setExpanded(open ? null : rowKey)}>{open ? '收起' : '详情'}{open ? <ChevronDown/> : <ChevronRight/>}</button>
                     {current ? <Btn kind="quiet" onClick={() => go('live')}>回到现场</Btn> : callable && row.article_id ? <Btn kind="quiet" onClick={()=>go('live')}>批次拨打</Btn> : null}
                   </div></td>
                 </tr>
-                {open && <tr><td colSpan={7} className="contact-detail-cell"><ContactDetails row={row} dialog={dialog} showHistory={showHistory}/></td></tr>}
+                {open && <tr><td colSpan={6} className="contact-detail-cell"><ContactDetails row={row} dialog={dialog} showHistory={showHistory}/></td></tr>}
               </Fragment>
             );
           })}</tbody>

@@ -60,7 +60,7 @@ def current_task(db, qid, revision):
     if not row or not row['enabled'] or row['article_version'] != row['current_version'] or row['purpose'] != row['version_purpose']:
         return False
     person = db.execute(PERSON+' WHERE id=?', (row['contact_id'],)).fetchone()
-    if not person or person['permission'] != 'allowed' or not person['evidence'].strip():
+    if not person or person['permission'] != 'allowed':
         return False
     actual = task_signature(row['article_id'], row['article_version'], person, json.loads(row['params_json']))
     return actual == row['article_basis'] == revision
@@ -77,7 +77,7 @@ class ArticleRuns:
         article = self.book.get(article_id)
         day = date.today().isoformat()
         with self.store._db() as db:
-            people = db.execute(PERSON+" WHERE permission='allowed' AND trim(evidence)<>'' ORDER BY id").fetchall()
+            people = db.execute(PERSON+" WHERE permission='allowed' ORDER BY id").fetchall()
             existing = {r['contact_id']:r for r in db.execute('SELECT * FROM daily_queue WHERE day=? AND article_id=?',(day,article_id))}
             result = []
             for p in people:
@@ -109,8 +109,8 @@ class ArticleRuns:
                 continue
             seen.add(cid)
             person = db.execute(PERSON+' WHERE id=?',(cid,)).fetchone()
-            if not person or person['permission'] != 'allowed' or not person['evidence'].strip():
-                block('本批名单','有客户的联系许可已变化。','刷新名单并核实许可。')
+            if not person or person['permission'] != 'allowed':
+                block('本批名单','有客户已停止联系。','刷新名单后重试。')
                 continue
             name = person['name'] or '尾号 '+person['phone'][-4:]
             values = item.get('params',{})

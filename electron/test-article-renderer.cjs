@@ -72,8 +72,7 @@ test('article handbook opens and the checked batch starts with its reviewed cons
   await until(()=>query('.article-check-result'),'check results did not render');
   assert.deepEqual(JSON.parse(JSON.stringify(calls.find(c=>c.op==='article_check').args)),
     {article_id:7,version:2,recipients:[{contact_id:12,params:{}}]});
-  assert.equal(btn('开始拨打').disabled,true);
-  query('.article-start input[type=checkbox]').click();
+  assert.equal(btn('开始拨打').disabled,false);
   await click('开始拨打');
   await until(()=>!query('dialog'),'checked batch did not start');
   assert.deepEqual(JSON.parse(JSON.stringify(calls.find(c=>c.op==='unattended_start').args)),
@@ -106,7 +105,8 @@ test('contact imports, permission changes and scoped history work with a read-on
     'contact import did not finish');
   await click('详情');
   await until(()=>query('.contact-detail'),'contact detail did not open');
-  assert.match(query('.contact-detail').textContent,/门店登记/);
+  assert.equal(query('.contact-filters')?.textContent.includes('联系许可'),false);
+  assert.equal(query('.contact-table thead')?.textContent.includes('联系许可'),false);
   await click('停止联系');
   await until(()=>query('form.dialog'),'permission dialog did not open');
   query('form.dialog button[type=submit]').click();

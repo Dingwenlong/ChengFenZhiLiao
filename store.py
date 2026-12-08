@@ -50,9 +50,9 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS contacts (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
     phone TEXT NOT NULL UNIQUE,
-    permission TEXT NOT NULL DEFAULT 'pending'
+    permission TEXT NOT NULL DEFAULT 'allowed'
         CHECK(permission IN ('pending','allowed','blocked')),
-    evidence TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '导入默认许可', source TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL, permission_updated_at TEXT
 );
 CREATE TABLE IF NOT EXISTS permissions_history (
@@ -255,6 +255,11 @@ class Store:
                     db.execute(f"""INSERT OR IGNORE INTO article_receipts(call_id,{','.join(fields)})
                         SELECT c.id,{values} FROM calls c JOIN daily_queue q ON q.id=c.queue_id
                         JOIN notice_receipts n ON n.call_id=c.id WHERE q.article_id IS NOT NULL AND c.purpose='notice'""")
+            db.execute("""UPDATE contacts
+                SET permission='allowed',
+                    evidence=CASE WHEN trim(evidence)='' THEN '导入默认许可' ELSE evidence END,
+                    permission_updated_at=COALESCE(permission_updated_at,created_at)
+                WHERE permission='pending'""")
             db.execute('INSERT OR REPLACE INTO article_workspace(id,historical_call_limit) VALUES(1,?)',(limit,))
         return limit
 
@@ -311,8 +316,9 @@ class Store:
                     continue
                 name = str(row[ni] or "").strip() if ni is not None and ni < len(row) else ""
                 inserted = db.execute(
-                    "INSERT INTO contacts(name,phone,source,created_at) VALUES(?,?,?,?) "
-                    "ON CONFLICT(phone) DO NOTHING", (name, phone, source, at)
+                    "INSERT INTO contacts(name,phone,permission,evidence,source,created_at,permission_updated_at) "
+                    "VALUES(?,?,'allowed','导入默认许可',?,?,?) ON CONFLICT(phone) DO NOTHING",
+                    (name, phone, source, at, at)
                 ).rowcount
                 counts["added" if inserted else "duplicate"] += 1
         return counts
@@ -384,7 +390,7 @@ class Store:
         if permission not in ("pending","allowed","blocked"):
             raise ValueError("授权状态无效。")
         if permission == "allowed" and not evidence:
-            raise ValueError("请填写同意接收本次产品营销电话的依据及来源。")
+            evidence = "导入默认许可"
         with self._db(write=True) as db:
             self._permission(db, contact_id, permission, evidence, _now())
 
@@ -417,7 +423,7 @@ class Store:
             q = db.execute("""
                 SELECT q.contact_id,q.purpose,q.article_id,q.article_version,c.phone FROM daily_queue q JOIN contacts c ON c.id=q.contact_id
                 WHERE q.id=? AND q.day=? AND q.status='queued' AND c.permission='allowed'
-                    AND trim(c.evidence)<>'' AND q.article_id IS NOT NULL
+                    AND q.article_id IS NOT NULL
             """,(queue_id,_today())).fetchone()
             if not q:
                 raise ValueError("该任务已处理、已到期或客户尚未同意营销电话。")

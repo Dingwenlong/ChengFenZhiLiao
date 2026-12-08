@@ -54,17 +54,14 @@ class CallStoreTests(unittest.TestCase):
             self.assertEqual(self.store.contacts()[0]['name'],contact['name'])
         self.assertEqual(self.store.contacts()[0]['name'],'新姓名')
 
-    def test_import_is_not_consent_and_reimport_respects_dnc(self):
+    def test_import_defaults_to_allowed_and_reimport_respects_dnc(self):
         path = self.root / "input.csv"
         path.write_bytes(("手机号,姓名,同意\n+86 138-1234-5678,王,是\n"
                           "１３８１２３４５６７８,其他名字,是\n1e10,异常,是\n").encode("gb18030"))
         self.assertEqual(self.store.import_file(path), {"added":1,"duplicate":1,"invalid":1})
         c, = self.store.contacts()
-        self.assertEqual((c["name"], c["permission"]), ("王","pending"))
-        self.assertIsNone(self.runs.check(self.article['id'], [dict(contact_id=c['id'],params={})])['token'])
-        with self.assertRaises(ValueError):
-            self.store.set_permission(c["id"], "allowed", "  ")
-        self.store.set_permission(c["id"], "allowed", "客户主动勾选产品介绍回电")
+        self.assertEqual((c["name"], c["permission"]), ("王","allowed"))
+        self.assertIsNotNone(self.runs.check(self.article['id'], [dict(contact_id=c['id'],params={})])['token'])
         task, = self.tasks([c['id']])
         self.store.set_permission(c["id"], "blocked", "客户撤回")
         self.store.import_file(path)

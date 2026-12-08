@@ -20,7 +20,7 @@ function RecipientList({rows, fields, values, setValue, selected, toggle}) {
           <Field key={f} label={f}><input aria-label={(r.name||mask(r.phone))+' · '+f}
             value={values[r.contact_id]?.[f]||''} onChange={e=>setValue(r.contact_id,f,e.target.value)}/></Field>)}</div>}
       </div>)}
-      {!displayed.length&&<p className="muted">{rows.length?'没有匹配的客户。':'没有具备联系许可的客户。'}</p>}
+      {!displayed.length&&<p className="muted">{rows.length?'没有匹配的客户。':'没有可拨打的客户。'}</p>}
     </div>
   </section>;
 }
@@ -28,7 +28,7 @@ function RecipientList({rows, fields, values, setValue, selected, toggle}) {
 function BatchPreparation({article, close, refresh, notify, callerName, demo}) {
   const [rows,setRows]=useState(null), [selected,setSelected]=useState(new Set()), [values,setValues]=useState({});
   const [checked,setChecked]=useState(null), [busy,setBusy]=useState(false), [error,setError]=useState(''), [retry,setRetry]=useState(0);
-  const [caller,setCaller]=useState(callerName||''), [scope,setScope]=useState(false);
+  const [caller,setCaller]=useState(callerName||'');
   const [record,setRecord]=useState(false), [note,setNote]=useState('');
   const lock=useRef(false);
   useEffect(()=>{
@@ -41,7 +41,7 @@ function BatchPreparation({article, close, refresh, notify, callerName, demo}) {
     return ()=>{live=false;};
   },[article.id,retry]);
   function toggle(id) {
-    setChecked(null);setError('');setScope(false);
+    setChecked(null);setError('');
     setSelected(old=>{const next=new Set(old);if(next.has(id))next.delete(id);else next.add(id);return next;});
   }
   function setValue(id,k,v) {
@@ -59,12 +59,12 @@ function BatchPreparation({article, close, refresh, notify, callerName, demo}) {
   }
   async function start(e) {
     e.preventDefault();
-    if (!checked?.token || lock.current || !scope || (!demo && !caller.trim())) return;
+    if (!checked?.token || lock.current || (!demo && !caller.trim())) return;
     lock.current=true;setBusy(true);setError('');
     try {
-      if (demo) await request('article_demo_start',{article_token:checked.token,notice_scope_checked:scope});
+      if (demo) await request('article_demo_start',{article_token:checked.token,notice_scope_checked:true});
       else await request('unattended_start',{article_token:checked.token,caller_name:caller.trim(),
-        notice_scope_checked:scope,record_calls:record,consent_note:record?note.trim():''});
+        notice_scope_checked:true,record_calls:record,consent_note:record?note.trim():''});
       close();await refresh();notify(demo?'模拟联系已准备，确认接通后可开始对话。':'文章批次已启动。');
     } catch(ex){setError(readError(ex));setChecked(null);} finally{lock.current=false;setBusy(false);}
   }
@@ -82,12 +82,10 @@ function BatchPreparation({article, close, refresh, notify, callerName, demo}) {
     </section>}
     {checked?.token && <form className="article-start" onSubmit={start}>
       {!demo && <Field label="来电单位或服务名称"><input required value={caller} maxLength={60} onChange={e=>setCaller(e.target.value)}/></Field>}
-      <label className="article-check"><input type="checkbox" checked={scope} required onChange={e=>setScope(e.target.checked)}/>
-        已核实本批客户的联系许可覆盖本次{purposeLabel(article.purpose)}</label>
       {!demo && <label className="article-check"><input type="checkbox" checked={record} onChange={e=>setRecord(e.target.checked)}/>在客户同意后录音</label>}
       {!demo && record && <Field label="录音补充告知（可选）"><input maxLength={400} value={note} onChange={e=>setNote(e.target.value)}/></Field>}
       <p className="source">{demo?'使用本机模拟资料逐通文字演示。':'接通后先征询本通授权。必要问句与文章标准段落将由火山方舟 DeepSeek 处理，客户专属字段在本机替换。'}</p>
-      <Btn type="submit" icon={Play} kind="primary" disabled={busy||!scope||(!demo&&!caller.trim())}>
+      <Btn type="submit" icon={Play} kind="primary" disabled={busy||(!demo&&!caller.trim())}>
         {demo?'开始模拟':'开始拨打'}</Btn>
     </form>}
   </>;

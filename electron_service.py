@@ -352,12 +352,10 @@ class Service:
             raise ValueError('文章版本已变化，请重新选择。')
         return self.article_runs.check(article_id,recipients)
 
-    def op_article_demo_start(self,article_token,notice_scope_checked=False):
+    def op_article_demo_start(self,article_token,notice_scope_checked=True):
         if self.demo_model!='fixture' or self.active or self.batch:
             raise ValueError('请在空闲的离线模拟工作台中演示文章。')
-        article=self.article_runs.peek(article_token)
-        if article['purpose']=='notice' and notice_scope_checked is not True:
-            raise ValueError('请先核对模拟名单的通知事项。')
+        self.article_runs.peek(article_token)
         self.article_demo_tasks=self.article_runs.activate(article_token)
         return self.op_article_demo_next()
 
@@ -544,15 +542,13 @@ class Service:
         if self.batch:self.batch.cancel.set();self.batch.message('坐席已停止批次，正在结束当前电话')
         return self._hangup(call_id)
 
-    def op_unattended_start(self,article_token,caller_name='',notice_scope_checked=False,record_calls=False,consent_note=''):
+    def op_unattended_start(self,article_token,caller_name='',notice_scope_checked=True,record_calls=False,consent_note=''):
         if self.demo_model or self.active or self.batch:raise ValueError('请在空闲的正式工作台启动无人值守。')
         if not isinstance(caller_name,str) or not caller_name.strip() or len(caller_name)>60:raise ValueError('请填写实际来电单位或服务名称（最多 60 字）。')
         if type(notice_scope_checked) is not bool or type(record_calls) is not bool or not isinstance(consent_note,str) or len(consent_note)>400:
             raise ValueError('请核对批次授权设置。')
         self._refresh_portable_devices()
         article=self.article_runs.peek(article_token)
-        if article['purpose']=='notice' and not notice_scope_checked:
-            raise ValueError('请核对本批客户的联系许可涵盖这篇通知。')
         cfg=self.config
         if any(type(cfg[k]) is not int for k in ('input_id','output_id')):raise ValueError('请先选择这台电脑的来话与回话音频端点。')
         if record_calls and (not cfg['caller_device'] or not cfg['agent_device'] or cfg['agent_device']==cfg['caller_device']):

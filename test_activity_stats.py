@@ -138,7 +138,8 @@ class ActivityTests(unittest.TestCase):
         svc = Service(original)
         try:
             article = svc.op_article_publish('旧模板快照','请到{{地点}}报到。','notice')
-            candidate, = svc.op_article_candidates(article['id'])
+            candidates = svc.op_article_candidates(article['id'])
+            candidate = next(c for c in candidates if c['contact_id'] == 1)
             self.assertEqual(candidate['params'],{})
             self.assertFalse(candidate['scheduled'])
             self.assertIsNone(svc.op_article_check(article['id'], [dict(contact_id=1,params={})])['token'])
