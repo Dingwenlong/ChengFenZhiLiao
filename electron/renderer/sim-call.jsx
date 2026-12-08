@@ -24,7 +24,7 @@ export default function SimCall({s,refresh,notify}){
   const articles=(s.articles||[]).filter(a=>a.enabled);
   const [articleId,setArticleId]=useState(''),[name,setName]=useState(''),[values,setValues]=useState({}),[text,setText]=useState('');
   const [busy,setBusy]=useState(''),[error,setError]=useState(''),[recording,setRecording]=useState(false),[heard,setHeard]=useState('');
-  const audio=useRef(null),mic=useRef(null),thread=useRef(null);
+  const audio=useRef(null),mic=useRef(null),thread=useRef(null),working=useRef(false);
   const article=articles.find(a=>String(a.id)===articleId);
 
   useEffect(()=>{setValues({})},[articleId]);
@@ -37,7 +37,7 @@ export default function SimCall({s,refresh,notify}){
     if(!run)return;
     if(run.timer)clearInterval(run.timer);
     if(run.source){run.source.onended=null;try{run.source.stop()}catch{}}
-    if(run.context.state!=='closed')run.context.close().catch(()=>{});
+    if(run.context&&run.context.state!=='closed')run.context.close().catch(()=>{});
     if(cancel&&run.token)request('sim_playback',{token:run.token,event:'cancel'}).catch(()=>{});
   }
   function stopMic(){
@@ -45,19 +45,20 @@ export default function SimCall({s,refresh,notify}){
     mic.current=null;
     if(!run)return;
     clearTimeout(run.timer);
-    try{run.processor.disconnect();run.source.disconnect()}catch{}
-    run.stream.getTracks().forEach(t=>t.stop());
-    if(run.context.state!=='closed')run.context.close().catch(()=>{});
+    run.processor?.disconnect();run.source?.disconnect();
+    run.stream?.getTracks().forEach(t=>t.stop());
+    if(run.context&&run.context.state!=='closed')run.context.close().catch(()=>{});
     setRecording(false);
   }
 
   async function play(clip){
     stopAudio(true);
     if(!clip?.audio)return;
-    const run={token:clip.audio.token,context:new AudioContext()};
+    const run={token:clip.audio.token};
     audio.current=run;
     const signal=event=>request('sim_playback',{token:run.token,event});
     try{
+      run.context=new AudioContext();
       await run.context.resume();
       const source=pcmSource(run.context,clip.audio);
       run.source=source;
@@ -79,16 +80,19 @@ export default function SimCall({s,refresh,notify}){
         finally{checking=false}
       },400);
     }catch(e){
-      if(audio.current===run){stopAudio(true);setError(readError(e))}
+      if(audio.current===run){
+        stopAudio(false);setError(readError(e));
+        await signal('cancel').catch(()=>{});await refresh().catch(()=>{});
+      }
     }
   }
 
   async function run(label,fn){
-    if(busy)return;
-    setBusy(label);setError('');
+    if(working.current)return;
+    working.current=true;setBusy(label);setError('');
     try{const result=await fn();await refresh();return result}
     catch(e){setError(readError(e));await refresh().catch(()=>{});return null}
-    finally{setBusy('')}
+    finally{working.current=false;setBusy('')}
   }
 
   async function incoming(){
@@ -100,6 +104,7 @@ export default function SimCall({s,refresh,notify}){
     if(result)await play(result);
   }
   async function say(input,heardText){
+    if(mic.current||working.current)return;
     // The simulated customer is speaking over the reply: stop local playback before asking for the next one,
     // so a receipt for the superseded clip can never be mistaken for a dropped call.
     stopAudio(true);
@@ -113,26 +118,30 @@ export default function SimCall({s,refresh,notify}){
   async function reset(){stopAudio(true);stopMic();setHeard('');await run('reset',()=>request('sim_reset',{}))}
 
   async function startMic(){
-    if(recording||busy)return;
+    if(mic.current||working.current)return;
+    const capture={chunks:[]};
+    mic.current=capture;
     setError('');
     try{
       const stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true}});
-      const context=new AudioContext({sampleRate:16000});
-      const source=context.createMediaStreamSource(stream);
-      const processor=context.createScriptProcessor(4096,1,1);
-      const chunks=[];
+      if(mic.current!==capture){stream.getTracks().forEach(track=>track.stop());return}
+      capture.stream=stream;
+      const context=capture.context=new AudioContext({sampleRate:16000});
+      const source=capture.source=context.createMediaStreamSource(stream);
+      const processor=capture.processor=context.createScriptProcessor(4096,1,1);
+      let remaining=MAX_SECONDS*context.sampleRate;
       processor.onaudioprocess=e=>{
-        const data=e.inputBuffer.getChannelData(0);
+        if(mic.current!==capture||remaining<=0)return;
+        const data=e.inputBuffer.getChannelData(0).subarray(0,remaining);
         const pcm=new Int16Array(data.length);
         for(let i=0;i<data.length;i++)pcm[i]=Math.max(-1,Math.min(1,data[i]))*32767;
-        chunks.push(pcm);
+        capture.chunks.push(pcm);remaining-=data.length;
       };
       source.connect(processor);processor.connect(context.destination);
-      const run_={stream,context,source,processor,chunks};
-      run_.timer=setTimeout(()=>{if(mic.current===run_)finishMic()},MAX_SECONDS*1000);
-      mic.current=run_;setRecording(true);
+      capture.timer=setTimeout(()=>{if(mic.current===capture)finishMic()},MAX_SECONDS*1000);
+      setRecording(true);
       stopAudio(true); // Speaking over the reply interrupts it, as on a real call.
-    }catch(e){setError('无法使用麦克风：'+readError(e))}
+    }catch(e){if(mic.current===capture){stopMic();setError('无法使用麦克风：'+readError(e))}}
   }
   async function finishMic(){
     const current=mic.current;
@@ -141,7 +150,7 @@ export default function SimCall({s,refresh,notify}){
     stopAudio(true);
     const pcm=encodePcm(current.chunks);
     if(!pcm){setError('没有录到声音，请重试。');return}
-    const result=await run('say',()=>request('sim_utter_audio',{pcm,rate:16000}));
+    const result=await run('say',()=>request('sim_utter_audio',{pcm,rate:current.context.sampleRate}));
     if(result){setHeard(result.turns?.at(-1)?.heard||'');await play(result)}
   }
 
@@ -181,9 +190,12 @@ export default function SimCall({s,refresh,notify}){
           :<Btn icon={Mic} disabled={Boolean(busy)} onClick={startMic}>开始说话</Btn>}
         <form className="sim-say" onSubmit={e=>{e.preventDefault();if(text.trim())say(text.trim())}}>
           <input aria-label="模拟客户发言" placeholder="或直接输入客户发言，例如：多少钱？" maxLength={300} value={text} onChange={e=>setText(e.target.value)}/>
-          <Btn type="submit" icon={Send} disabled={Boolean(busy)||!text.trim()}>{busy==='say'?'处理中':'发送'}</Btn>
+          <Btn type="submit" icon={Send} disabled={recording||Boolean(busy)||!text.trim()}>{busy==='say'?'处理中':'发送'}</Btn>
         </form>
-        <Btn kind="quiet" icon={Volume2} disabled={!sim.clip} onClick={()=>stopAudio(true)}>停止播报</Btn>
+        <Btn kind="quiet" icon={Volume2} disabled={!sim.clip||Boolean(busy)} onClick={()=>run('cancel',()=>{
+          const token=audio.current?.token||sim.clip.token;
+          stopAudio(false);return request('sim_playback',{token,event:'cancel'});
+        })}>停止播报</Btn>
       </>}
       <Btn kind="danger" icon={PhoneOff} disabled={Boolean(busy)} onClick={()=>hangup('agent')}>坐席挂断</Btn>
       <Btn kind="quiet" icon={PhoneOff} disabled={Boolean(busy)} onClick={()=>hangup('customer')}>客户挂断</Btn>

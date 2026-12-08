@@ -135,6 +135,9 @@ class TurnDetector:
         self.speech.extend(frame)
         self.quiet = 0 if voiced else self.quiet + 1
         if len(self.speech) > ASR_RATE * 2 * 35:
+            self.speech = None
+            self.history.clear()
+            self.voiced = self.quiet = 0
             raise RuntimeError('单次讲话超过 35 秒，或来话音轨持续有噪声。')
         if self.quiet < 15:
             return None
@@ -156,7 +159,8 @@ class GuidedAgent:
     def __init__(self, caller_input_id, reply_output_id, on_status, key=None, workspace_id=None,
                  *, get_initial, get_reply, authorize, can_process, on_decline=None,
                  still_current=None, on_handoff=None, on_phase=None, on_played=None, render_voice=None,
-                 asr_provider='dashscope', rtc=None, on_interrupted=None):
+                 asr_provider='dashscope', rtc=None, on_interrupted=None,
+                 on_captured_request=None, disconnected=None):
         self.source = caller_input_id
         self.sink = reply_output_id
         self.on_status = on_status
@@ -174,6 +178,8 @@ class GuidedAgent:
         self.on_phase = on_phase or (lambda phase: None)
         self.on_played = on_played
         self.on_interrupted = on_interrupted
+        self.on_captured_request = on_captured_request
+        self.disconnected = disconnected or (lambda: False)
         self.render_voice = render_voice
         self.ended = threading.Event()
         self.thread = None
@@ -239,12 +245,12 @@ class GuidedAgent:
             raise RuntimeError('通话或当次授权已结束。')
         return True
 
-    def _wait_for_result(self, function, *args):
+    def _wait_for_result(self, function, *args, captured=False):
         """Release local audio promptly on stop even when a dispatched provider request is slow."""
         result = queue.Queue(maxsize=1)
 
         def work():
-            if self.ended.is_set():
+            if self.ended.is_set() and not captured:
                 return
             try:
                 value = function(*args)
@@ -266,6 +272,18 @@ class GuidedAgent:
                 raise value
             return value
         return None
+
+    def _recognize_turn(self, recognize, pcm):
+        if self.ended.is_set() or not self.can_process():
+            if not self.disconnected() or not self.on_captured_request:
+                return None
+            # Only local ASR may start after hangup.
+            if self.asr_provider != 'local':
+                recognize = load_recognizer()
+        text = recognize(pcm)
+        if text and self.on_captured_request and self.on_captured_request(text):
+            raise RuntimeError('客户要求停止联系或撤回处理同意。')
+        return text
 
     def _speak(self, output, plan, generation):
         if not self._check_active():
@@ -362,10 +380,8 @@ class GuidedAgent:
                             generation, pcm = self.turns.get(timeout=.4)
                         except queue.Empty:
                             continue
-                        if not self._check_active():
-                            break
                         self.on_phase('recognizing')
-                        text = self._wait_for_result(recognize, pcm)
+                        text = self._wait_for_result(self._recognize_turn, recognize, pcm, captured=True)
                         if not self._check_active():
                             break
                         if not text:
@@ -380,6 +396,15 @@ class GuidedAgent:
                 message = f'请人工接手。{reason}'
         finally:
             self.stop()
+            # The streams have closed. Inspect complete turns queued before the
+            # disconnect, without dispatching replies or opening another device.
+            if self.disconnected() and self.on_captured_request:
+                while not self.turns.empty():
+                    _, pcm = self.turns.get_nowait()
+                    try:
+                        self._recognize_turn(recognize, pcm)
+                    except Exception as exc:
+                        self.on_status(str(exc) if isinstance(exc, RuntimeError) else '断开前的来话未能完成本机识别。')
             notice = '请人工接手。' + self.audio_error if self.audio_error else message
             if self.on_handoff and notice.startswith('请人工接手。'):
                 self.on_handoff(notice)

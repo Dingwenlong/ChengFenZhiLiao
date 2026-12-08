@@ -5,24 +5,16 @@ const fsSync = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
-const { fileURLToPath } = require('node:url');
+const { allowMicrophone, isEntry, recordingFile, stopEngine } = require('./desk-access.cjs');
 
 const applicationTitle = '成分知了';
 const articleOperations = ['article_get','article_publish','article_disable','article_try','article_candidates','article_check','article_suggest','article_demo_start','article_demo_next'];
 const entry = path.join(__dirname, 'ui-dist', 'index.html');
-const exposed = new Set(['select_voice','voice_sample','prepare_notice_audio','notice_audio_event','confirm_sale','review_notice','publish_notice','notice_commit','schedule_notice','preview_notice','snapshot','activity','product_detail','search_contacts','preview','profile','permission','make_queue','start_call','hangup_call','unattended_start','unattended_stop','mark_dialed','mark_connected','consent','revoke','record_start','record_stop','bot_start','bot_stop','sdk_demo_turn','handoff','finish','call_detail','delete_media','devices','settings','process','sim_incoming','sim_answer','sim_utter','sim_utter_audio','sim_playback','sim_hangup','sim_state','sim_reset']);
+const exposed = new Set(['select_voice','voice_sample','confirm_sale','review_notice','snapshot','activity','search_contacts','permission','hangup_call','unattended_start','unattended_stop','mark_dialed','mark_connected','consent','revoke','record_start','record_stop','bot_start','bot_stop','article_demo_turn','handoff','finish','call_detail','delete_media','devices','settings','process','sim_incoming','sim_answer','sim_utter','sim_utter_audio','sim_playback','sim_hangup','sim_state','sim_reset']);
 // A captured utterance is base64 PCM, so the simulated call carries a larger payload than ordinary requests.
 const AUDIO_OPS = new Set(['sim_utter_audio']);
 const MAX_PAYLOAD = 256 * 1024;
 const MAX_AUDIO_PAYLOAD = 4 * 1024 * 1024;
-const templates = new Map([
-  ['notices',['通知话术模板','通知编号,版本,名称,通知正文,问题,审核答复,来源,有效起始,有效截止,状态']],
-  ['notice_cases',['通知名单模板','手机号,排期,业务事项号']],
-  ['contacts',['客户导入模板','姓名,手机号']],
-  ['profiles',['客户初配资料模板','手机号,客户需求标签,资料来源,预选产品编号']],
-  ['products',['产品问答模板','产品编号,版本,产品名称,话题/问题,标准答复,来源,有效起始,有效截止,状态,适用需求']],
-  ['assignments',['产品限定范围模板','手机号,产品编号,优先级']],
-]);
 let window, child, nextId = 0, fatal = '', quitting = false, closing = false;
 const pending = new Map();
 const rtcMedia=require('./rtc-host.cjs').createRtcHost((sessionId,message)=>{
@@ -42,9 +34,8 @@ function terminateRequests(message) {
 function startEngine() {
   const exe = app.isPackaged ? path.join(process.resourcesPath,'call-engine.exe') : 'python';
   const args = app.isPackaged ? [] : ['-X','utf8','-B','-u',path.join(__dirname,'..','electron_service.py')];
-  const worker=app.isPackaged ? path.join(process.resourcesPath,'agents-worker.mjs') : path.join(__dirname,'agents-worker.mjs');
-  child = spawn(exe,args,{windowsHide:true, stdio:['pipe','pipe','pipe'], env:{...process.env,PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8',CALL_DESK_SDK_NODE:process.execPath,CALL_DESK_SDK_WORKER:worker}});
-  child.stderr.resume();
+  child = spawn(exe,args,{windowsHide:true, stdio:['pipe','pipe','pipe'], env:{...process.env,PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8'}});
+  child.stderr.pipe(process.stderr,{end:false});
   child.stdin.on('error',()=>terminateRequests(fatal || '本机数据服务已断开。请重新打开工作台。'));
   child.on('error',()=>terminateRequests('本机数据服务无法启动，请核对程序目录。'));
   child.on('exit',()=>{child=null;if (!quitting) terminateRequests(fatal || '本机数据服务已退出。请重新打开工作台。');});
@@ -78,8 +69,7 @@ function call(op,args={}) {
 
 function verifySender(event) {
   if (!window || window.isDestroyed() || event.sender!==window.webContents || event.senderFrame!==window.webContents.mainFrame) throw new Error('请求来源无效。');
-  const url=new URL(event.senderFrame.url);
-  if (url.protocol!=='file:' || path.resolve(fileURLToPath(url))!==path.resolve(entry)) throw new Error('仅本地工作台可以执行此操作。');
+  if (!isEntry(event.senderFrame.url,entry)) throw new Error('仅本地工作台可以执行此操作。');
 }
 
 function handler(name,fn) {
@@ -129,36 +119,34 @@ function bindIpc(){
       filters:[{name:'文章',extensions:['docx','txt','md','pdf']}]});
     if (picked.canceled || picked.filePaths.length!==1) return null;
     const file=picked.filePaths[0];
+    if (file.startsWith('\\\\')||file.startsWith('//')) throw Error('请选择本机文件。');
     const stat=await fs.stat(file);
     if (!stat.isFile() || !/\.(docx|txt|md|pdf)$/i.test(file) || stat.size>20*1024*1024)
       throw Error('请选择 20 MB 以内的 Word、文本、Markdown 或 PDF 文章。');
     return call('article_file',{path:file});
   });
-  handler('desk:import',async (kind,context={})=>{
-    if (!templates.has(kind)) throw new Error('文件类型无效。');
-    const result=await dialog.showOpenDialog(window,{title:templates.get(kind)[0].replace('模板','')+' · 选择数据文件',properties:['openFile'],filters:[{name:'CSV 或 Excel 文件',extensions:['csv','xlsx']}]});
+  handler('desk:import',async (kind)=>{
+    if (kind !== 'contacts') throw new Error('文件类型无效。');
+    const result=await dialog.showOpenDialog(window,{title:'客户导入 · 选择数据文件',properties:['openFile'],filters:[{name:'CSV 或 Excel 文件',extensions:['csv','xlsx']}]});
     if (result.canceled || result.filePaths.length!==1) return null;
-    const file=result.filePaths[0];const info=await fs.stat(file);
+    const file=result.filePaths[0];
+    if (file.startsWith('\\\\')||file.startsWith('//')) throw Error('请选择本机文件。');
+    const info=await fs.stat(file);
     if (!info.isFile() || !/\.(csv|xlsx)$/i.test(file) || info.size>30*1024*1024) throw new Error('请选择 30 MB 以内的 CSV 或 XLSX 文件。');
-    if(kind==='notices'||kind==='notice_cases'){
-      return call('notice_file',{kind:kind==='notices'?'definitions':'recipients',path:file,code:context.code||null});
-    }
     return call('import_file',{kind,path:file});
   });
-  handler('desk:save-template',async (kind,context={})=>{
-    if (!templates.has(kind)) throw new Error('模板类型无效。');
-    const [name,standard]=templates.get(kind);
-    const line=kind==='notice_cases'?(await call('notice_headers',{code:context.code,version:context.version})).join(','):standard;
-    const chosen=await dialog.showSaveDialog(window,{title:'保存导入模板',defaultPath:name+'.csv',filters:[{name:'CSV',extensions:['csv']}]});
+  handler('desk:save-template',async (kind)=>{
+    if (kind !== 'contacts') throw new Error('模板类型无效。');
+    const chosen=await dialog.showSaveDialog(window,{title:'保存导入模板',defaultPath:'客户导入模板.csv',filters:[{name:'CSV',extensions:['csv']}]});
     if (chosen.canceled || !chosen.filePath) return false;
     if (path.extname(chosen.filePath).toLowerCase()!=='.csv') throw new Error('模板文件应使用 .csv 后缀。');
-    await fs.writeFile(chosen.filePath,'\uFEFF'+line+'\r\n',{encoding:'utf8'}); return true;
+    await fs.writeFile(chosen.filePath,'\uFEFF姓名,手机号\r\n',{encoding:'utf8'}); return true;
   });
   handler('desk:play',async callId=>{
     if (!Number.isSafeInteger(callId)||callId<=0) throw new Error('请选择一通有效记录。');
     const file=await call('playback',{call_id:callId});
-    if (path.extname(file).toLowerCase()!=='.wav') throw new Error('找不到这通电话的录音。');
-    const error=await shell.openPath(file);if (error) throw new Error('无法打开本机 WAV 播放器。');
+    const dataDir=process.env.CALL_DESK_DATA||path.join(process.env.LOCALAPPDATA||os.homedir(),'CustomerCallDesk');
+    const error=await shell.openPath(await recordingFile(dataDir,file));if (error) throw new Error('无法打开本机 WAV 播放器。');
   });
   handler('desk:copy-active',async()=>{
     const active=(await call('snapshot')).active;
@@ -168,10 +156,12 @@ function bindIpc(){
 }
 
 async function createWindow(){
-  session.defaultSession.setPermissionRequestHandler((_wc,_permission,answer)=>answer(false));
-  session.defaultSession.setPermissionCheckHandler(()=>false);
+  session.defaultSession.setPermissionRequestHandler((wc,permission,answer,details)=>
+    answer(allowMicrophone(window,wc,permission,details,entry)));
+  session.defaultSession.setPermissionCheckHandler((wc,permission,_origin,details)=>
+    allowMicrophone(window,wc,permission,details,entry));
   session.defaultSession.webRequest.onHeadersReceived((details,reply)=>reply({responseHeaders:{...details.responseHeaders,'Content-Security-Policy':["default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"]}}));
-  window=new BrowserWindow({width:1440,height:940,minWidth:1024,minHeight:680,show:false,frame:false,backgroundColor:'#f6f6f6',title:applicationTitle,icon:path.join(__dirname,'icon.ico'),autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true,webviewTag:false,devTools:!app.isPackaged}});
+  window=new BrowserWindow({width:1440,height:940,minWidth:1024,minHeight:680,show:false,frame:false,backgroundColor:'#f5f3ee',title:applicationTitle,icon:path.join(__dirname,'icon.ico'),autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true,webviewTag:false,devTools:!app.isPackaged}});
   window.on('page-title-updated', event => event.preventDefault());
   for (const eventName of ['maximize','unmaximize','focus','blur','minimize','restore']) {
     window.on(eventName,notifyWindowState);
@@ -199,8 +189,8 @@ if (app.commandLine.hasSwitch('sdk-demo')) {
   fsSync.mkdirSync(path.join(dir,'profile'));
   app.setPath('userData',path.join(dir,'profile'));
   process.env.CALL_DESK_DATA=path.join(dir,'data');
-  process.env.CALL_DESK_SDK_DEMO='1';process.env.CALL_DESK_SEED_DEMO='1';process.env.CALL_DESK_DEMO_MODEL='fixture';
-  delete process.env.OPENAI_API_KEY;delete process.env.DASHSCOPE_API_KEY;
+  process.env.CALL_DESK_SDK_DEMO='1';process.env.CALL_DESK_SEED_DEMO='1';
+  delete process.env.DASHSCOPE_API_KEY;
   delete process.env.ARK_API_KEY;delete process.env.VOLC_RTC_APP_KEY;
   delete process.env.FISH_API_KEY;delete process.env.FISH_AUDIO_API_KEY;
 } else if (!app.commandLine.hasSwitch('user-data-dir')) {
@@ -212,5 +202,13 @@ else {
   app.on('second-instance',()=>{if(window&&!window.isDestroyed()){if(window.isMinimized())window.restore();window.show();window.focus();}});
   app.whenReady().then(async()=>{app.setAppUserModelId('CustomerCallWorkbench.Desktop');bindIpc();startEngine();await createWindow();}).catch(()=>{dialog.showErrorBox('启动失败','无法载入桌面程序，请检查整个发行目录是否完整。');app.exit(1);});
   app.on('window-all-closed',()=>app.quit());
-  app.on('will-quit',()=>{quitting=true;rtcMedia.shutdown();if(child?.stdin.writable)child.stdin.end();});
+  let waitingForEngine=false;
+  app.on('will-quit',event=>{
+    quitting=true;rtcMedia.shutdown();
+    if(!child)return;
+    event.preventDefault();
+    if(waitingForEngine)return;
+    waitingForEngine=true;
+    stopEngine(child,()=>{child=null;app.quit()});
+  });
 }

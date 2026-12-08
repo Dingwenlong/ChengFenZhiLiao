@@ -41,6 +41,4 @@ recordings/
 *.xls
 *.csv
 !/客户导入模板.csv
-!/客户初配资料模板.csv
-!/产品问答模板.csv
 desktop.lock

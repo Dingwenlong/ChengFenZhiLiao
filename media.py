@@ -1,5 +1,6 @@
 """Capture explicitly chosen Windows call-audio endpoints using FFmpeg DirectShow."""
 
+import locale
 import os
 import re
 import shutil
@@ -21,9 +22,16 @@ def _hidden():
 
 
 def parse_devices(stderr: bytes) -> list[str]:
-    lines = stderr.decode("utf-8", errors="replace").splitlines()
+    try:
+        output = stderr.decode("utf-8")
+    except UnicodeDecodeError:
+        # Electron sets PYTHONUTF8=1. getencoding() still returns the native
+        # ANSI code page used by older Windows builds of FFmpeg.
+        encoding = locale.getencoding() if hasattr(locale, "getencoding") else (
+            "mbcs" if os.name == "nt" else locale.getpreferredencoding(False))
+        output = stderr.decode(encoding, errors="replace")
     pattern = re.compile(r'^\[dshow @ [^\]]+\]\s+"(.+)"\s+\(audio\)\s*$')
-    matches = [m[1] for line in lines if (m := pattern.match(line))]
+    matches = [m[1] for line in output.splitlines() if (m := pattern.match(line))]
     return list(dict.fromkeys(matches))
 
 
@@ -36,6 +44,12 @@ def devices() -> list[str]:
     return parse_devices(result.stderr)
 
 
+class RecordingPublishError(OSError):
+    def __init__(self, path):
+        self.path = path
+        super().__init__(f"录音发布失败。完整录音已保存在录音目录的 {path.name}。")
+
+
 class Recorder:
     """Record a mono caller stream, or stereo with caller left and agent right."""
 
@@ -45,6 +59,8 @@ class Recorder:
         self.agent = agent_device.strip()
         if not self.caller:
             raise ValueError("请选择来话音频的录制端。")
+        if ":" in self.caller or ":" in self.agent:
+            raise ValueError("录音设备名称不能含有冒号。")
         if self.agent == self.caller:
             raise ValueError("双方分轨录音需要两个不同的录制端。")
         self.process = None
@@ -67,11 +83,23 @@ class Recorder:
             args += ["-map", "0:a", "-ac", "1"]
         return args + ["-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav", str(self._temp)]
 
-    def _cleanup(self):
+    def _cleanup(self, *, keep_temp=False):
+        process, self.process = self.process, None
+        if process is not None:
+            try:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+            finally:
+                if process.stdin:
+                    try:
+                        process.stdin.close()
+                    except OSError:
+                        pass  # A terminated process can close its pipe first.
         if self._log is not None:
             self._log.close()
             self._log = None
-        if self._temp is not None:
+        if self._temp is not None and not keep_temp:
             self._temp.unlink(missing_ok=True)
             self._temp = None
 
@@ -113,6 +141,7 @@ class Recorder:
         p = self.process
         if p is None or self._temp is None:
             raise RuntimeError("当前没有进行中的录音。")
+        keep_temp = False
         try:
             if p.poll() is None:
                 try:
@@ -133,12 +162,14 @@ class Recorder:
                 if (wav.getnchannels() != channels or wav.getframerate() != 16000
                         or wav.getsampwidth() != 2 or wav.getnframes() == 0):
                     raise RuntimeError("设备未写入有效的通话音频。")
-            if os.name == "nt":
-                os.rename(self._temp, self.path)  # Windows rename fails if destination exists.
-            else:
-                os.link(self._temp, self.path)
+            try:
+                if os.name == "nt":
+                    os.rename(self._temp, self.path)  # Windows rename fails if destination exists.
+                else:
+                    os.link(self._temp, self.path)
+            except OSError as exc:
+                keep_temp = True
+                raise RecordingPublishError(self._temp) from exc
             return self.path
         finally:
-            if p.stdin:
-                p.stdin.close()
-            self._cleanup()
+            self._cleanup(keep_temp=keep_temp)

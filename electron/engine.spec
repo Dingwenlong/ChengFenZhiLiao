@@ -17,7 +17,7 @@ for package in ('pdfplumber', 'pdfminer.six', 'cryptography', 'charset-normalize
 analysis = Analysis(
     [str(project / 'electron_service.py')], pathex=[str(project)],
     datas=datas, binaries=binaries, hiddenimports=hidden, hookspath=[],
-    hooksconfig={}, runtime_hooks=[], excludes=['pdfplumber.display', 'pypdfium2', 'pypdfium2_raw'],
+    hooksconfig={}, runtime_hooks=[], excludes=['tkinter', '_tkinter', 'pdfplumber.display', 'pypdfium2', 'pypdfium2_raw'],
     noarchive=False, optimize=0,
 )
 archive = PYZ(analysis.pure)

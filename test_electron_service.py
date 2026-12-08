@@ -1,4 +1,3 @@
-import csv
 import json
 import os
 import subprocess
@@ -7,10 +6,12 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import android_phone
-from catalog import PRODUCT_HEADERS
+from media import RecordingPublishError
+from phone_watch import Observation
+from test_article_fixtures import allow_sample_contacts, begin_task
 from electron_service import Service
 
 
@@ -22,25 +23,122 @@ class ElectronServiceTests(unittest.TestCase):
         self.s = Service(self.root)
         self.addCleanup(lambda: self.s.op_shutdown(force=True) if not self.s.closed else None)
 
-    def sheet(self, name, rows):
-        path=self.root/(name+'.csv')
-        with path.open('w',encoding='utf-8-sig',newline='') as out: csv.writer(out).writerows(rows)
-        return str(path)
-
     def populated(self):
-        db=self.s
-        contacts=self.sheet('contacts',[['姓名','手机号'],['虚构甲','13800000001'],['虚构乙','13800000002']])
-        db.call('import_file',{'kind':'contacts','path':contacts})
-        self.assertEqual(db.call('make_queue',{}),0)
-        for i in (1,2):db.call('permission',{'contact_id':i,'permission':'allowed','evidence':'测试许可'})
-        data=[list(PRODUCT_HEADERS)]
-        for pid,tag in [('TESTA','便携'),('TESTB','防水')]:
-            for topic,text in [('推荐介绍',f'标识{pid}'),('价格',f'{pid}测试定价')]:
-                data.append([pid,1,pid,topic,text,'测试目录','2020-01-01','2099-01-01','发布',tag])
-        db.call('import_file',{'kind':'products','path':self.sheet('catalog',data)})
-        for i,tag in [(1,'便携'),(2,'防水')]:
-            db.call('profile',{'contact_id':i,'tags':[tag],'source':'测试记录','preferred':''})
-        self.assertEqual(db.call('make_queue',{}),2)
+        self.tasks = allow_sample_contacts(self.s)
+
+    def test_import_rpcs_reject_unc_paths_before_file_access(self):
+        for path in (r'\\server\share\document.csv','//server/share/document.csv'):
+            for op,args in [('import_file',{'kind':'contacts'}),('article_file',{})]:
+                with self.subTest(path=path,op=op),patch.object(Path,'is_file') as probe:
+                    with self.assertRaisesRegex(ValueError,'本机'):self.s.call(op,{**args,'path':path})
+                    probe.assert_not_called()
+
+    def test_finish_commits_call_even_when_recording_fails(self):
+        self.populated()
+        ident=begin_task(self.s,self.tasks[0])
+        self.s.rec=Mock()
+        self.s.rec.stop.side_effect=RuntimeError('录音设备不可用')
+        self.s.notify=Mock()
+        self.assertTrue(self.s.call('finish',{'outcome':'no_answer'}))
+        self.assertIsNone(self.s.active)
+        self.assertEqual(self.s.db.get_call(ident)['outcome'],'no_answer')
+        self.s.notify.assert_any_call('error','通话已保存，录音保存失败。录音设备不可用')
+
+    def test_shutdown_completes_other_cleanup_after_recording_failure(self):
+        self.populated()
+        ident=begin_task(self.s,self.tasks[0])
+        self.s.rec=Mock()
+        self.s.rec.stop.side_effect=RuntimeError('录音设备不可用')
+        with self.assertRaisesRegex(RuntimeError,'录音设备不可用'):
+            self.s.call('shutdown',{'force':True})
+        self.assertTrue(self.s.closed)
+        self.assertIsNone(self.s.active)
+        self.assertEqual(self.s.db.get_call(ident)['outcome'],'interrupted')
+
+    def test_stop_waits_for_worker_and_blocks_reusing_its_device(self):
+        worker=Mock()
+        bot=self.s.bot=Mock(thread=worker)
+        self.s.call('bot_stop',{})
+        bot.stop.assert_called_once()
+        timeout=worker.join.call_args.kwargs['timeout']
+        self.assertTrue(0<timeout<=2)
+        worker.is_alive.return_value=True
+        with self.assertRaisesRegex(ValueError,'释放音频设备'):self.s.call('bot_start',{})
+        worker.is_alive.return_value=False
+        with self.assertRaisesRegex(ValueError,'先开始'):self.s.call('bot_start',{})
+        current=threading.current_thread()
+        self.s.bot=Mock(thread=current)
+        with patch.object(current,'join') as join:
+            self.s.call('bot_stop',{})
+            join.assert_not_called()
+
+    def test_media_delete_survives_database_and_filesystem_failures(self):
+        self.populated()
+        ident=begin_task(self.s,self.tasks[0])
+        self.s.call('consent',{})
+        path=self.s.record_dir/'recording.wav'
+        path.write_bytes(b'fixture')
+        self.s.db.attach_recording(ident,path)
+        self.s.call('finish',{'outcome':'connected'})
+        with patch.object(self.s.db,'delete_call_data',side_effect=RuntimeError('DB unavailable')):
+            with self.assertRaises(RuntimeError):self.s.call('delete_media',{'call_id':ident})
+        self.assertTrue(path.exists())
+        self.assertEqual(self.s.db.get_call(ident)['recording'],str(path))
+        with patch.object(Path,'unlink',side_effect=PermissionError):
+            with self.assertRaises(PermissionError):self.s.call('delete_media',{'call_id':ident})
+        self.assertEqual(self.s.db.get_call(ident)['recording'],'')
+        self.assertTrue(path.exists())
+        self.assertTrue(self.s.op_call_detail(ident)['pending_media_delete'])
+        self.assertTrue(self.s.call('delete_media',{'call_id':ident}))
+        self.assertFalse(path.exists())
+        self.assertFalse(self.s.op_call_detail(ident)['pending_media_delete'])
+
+    def test_late_withdrawal_cleans_staged_recording_on_ended_call(self):
+        self.populated()
+        ident=begin_task(self.s,self.tasks[0])
+        self.s.call('consent',{})
+        staged=self.s.record_dir/'.recording-fixture.wav'
+        staged.write_bytes(b'fixture')
+        self.s.rec=Mock()
+        self.s.rec.stop.side_effect=RecordingPublishError(staged)
+        self.s.call('finish',{'outcome':'connected'})
+        self.assertEqual(self.s.db.get_call(ident)['recording'],str(staged))
+        with patch.object(Path,'unlink',side_effect=PermissionError),self.assertRaises(PermissionError):
+            self.s._revoke_call(self.s.db.get_call(ident))
+        self.assertFalse(self.s.db.get_call(ident)['recording_consent'])
+        self.assertTrue(self.s.op_call_detail(ident)['pending_media_delete'])
+        self.s.call('delete_media',{'call_id':ident})
+        self.assertFalse(staged.exists())
+
+    def test_post_call_results_are_discarded_after_consent_is_withdrawn(self):
+        self.s.op_settings(audio_transport='local',key='fixture',ark_key='fixture')
+        self.populated()
+        for qid,kind in [(1,'asr'),(2,'facts')]:
+            with self.subTest(kind=kind):
+                ident=begin_task(self.s,self.tasks[qid-1])
+                self.s.op_mark_connected()
+                self.s.call('consent',{'ark_analysis_authorized':True})
+                path=self.s.record_dir/f'{qid}.wav'
+                path.write_bytes(b'fixture')
+                self.s.db.attach_recording(ident,path)
+                self.s.call('finish',{'outcome':'connected'})
+                self.s.db.save_transcript(ident,'原始转写')
+                started=threading.Event();release=threading.Event();finished=threading.Event()
+                def delayed(*args,**kwargs):
+                    started.set()
+                    if not release.wait(5):raise RuntimeError('测试等待授权撤回超时')
+                    return '迟到的转写' if kind=='asr' else {'summary':'迟到的分析'}
+                self.s.notify=lambda event,msg:finished.set() if event=='changed' else None
+                operation='transcribe' if kind=='asr' else 'analyze'
+                with patch('electron_service.'+operation,side_effect=delayed):
+                    self.s.call('process',{'call_id':ident,'kind':kind})
+                    try:
+                        self.assertTrue(started.wait(3))
+                        with self.s.lock:self.s._revoke_call(self.s.db.get_call(ident))
+                    finally:release.set()
+                    self.assertTrue(finished.wait(3))
+                saved=self.s.db.get_call(ident)
+                self.assertEqual((saved['recording_consent'],saved['transcript'],saved['analysis']),(0,'',{}))
 
     def test_adb_uses_configured_sdk_and_pins_the_selected_device(self):
         tools_dir=self.root/'sdk'/'platform-tools'
@@ -60,43 +158,25 @@ class ElectronServiceTests(unittest.TestCase):
     def test_adb_before_dispatch_preserves_queue_and_after_dispatch_requires_review(self):
         self.s.op_settings(audio_transport='local')
         self.populated()
-        q=self.s.db.queue()[0]['id']
+        task=self.tasks[0]
         with patch('android_phone.adb_executable',return_value='adb'),patch('android_phone._run',return_value='List of devices attached\n'):
-            with self.assertRaisesRegex(ValueError,'未连接'):self.s.op_start_call(q,'adb')
+            with self.assertRaisesRegex(ValueError,'未连接'):begin_task(self.s,task,'adb')
         self.assertIsNone(self.s.active)
         self.assertEqual(self.s.db.queue()[0]['status'],'queued')
         self.assertEqual(self.s.op_snapshot()['calls'],[])
-        with patch('android_phone.connected_phone',return_value=('adb','test-device')),patch('android_phone.dial',side_effect=RuntimeError('操作未获确认')) as dial:
-            with self.assertRaisesRegex(RuntimeError,'未获确认'):self.s.op_start_call(q,'adb')
-            with self.assertRaisesRegex(ValueError,'进行中'):self.s.op_start_call(q,'adb')
+        with patch('android_phone.connected_phone',return_value=('adb','test-device')), \
+             patch('electron_service.TelecomWatch') as watch, \
+             patch('android_phone.dial',side_effect=RuntimeError('操作未获确认')) as dial:
+            watch.return_value.arm.return_value = Observation('ready','手机空闲')
+            with self.assertRaisesRegex(RuntimeError,'未获确认'):begin_task(self.s,task,'adb')
+            with self.assertRaisesRegex(ValueError,'进行中'):begin_task(self.s,task,'adb')
             dial.assert_called_once()
         self.assertIsNotNone(self.s.active)
         self.assertEqual(self.s.op_activity()['stats']['total'],0)
 
-    def test_qualified_previews_and_current_version(self):
-        self.populated()
-        details=self.s.call('product_detail',{'product_id':'TESTA','version':1})
-        self.assertEqual(details['faqs'][0]['topic'],'推荐介绍')
-        self.assertEqual(details['faqs'][1]['source'],'测试目录')
-        initial=self.s.call('preview',{'contact_id':1})
-        self.assertEqual(initial['plan']['row']['product_id'],'TESTA')
-        self.assertEqual(self.s.call('preview',{'contact_id':2})['plan']['row']['product_id'],'TESTB')
-        ask=self.s.call('preview',{'contact_id':1,'question':'多少钱'})['plan']
-        self.assertEqual(ask['text'],'TESTA测试定价')
-        q=self.s.call('snapshot',{})['queue'][0]
-        with patch('os.startfile') as external:
-            result=self.s.call('start_call',{'queue_id':q['id'],'mode':'manual'})
-            self.assertEqual(result['phone'],'13800000001'); external.assert_not_called()
-        with self.assertRaises(ValueError):self.s.call('bot_start',{})
-        with self.assertRaises(ValueError):self.s.call('record_start',{})
-        self.s.call('consent',{});self.s.call('revoke',{})
-        self.s.call('finish',{'outcome':'declined'})
-        state=self.s.call('snapshot',{});self.assertIsNone(state['active']);self.assertEqual(state['contacts'][0]['permission'],'blocked')
-        self.assertIsNone(self.s.call('preview',{'contact_id':1})['plan']['row'])
-
     def test_cloud_queue_and_playback_path(self):
-        self.s.op_settings(inference_provider='openai',audio_transport='local')
-        self.populated();ident=self.s.call('start_call',{'queue_id':1})['call_id'];self.s.call('consent',{})
+        self.s.op_settings(audio_transport='local',ark_key='fixture')
+        self.populated();ident=begin_task(self.s,self.tasks[0]);self.s.op_mark_connected();self.s.call('consent',{'ark_analysis_authorized':True})
         audio=self.s.record_dir/'fixture.wav';audio.write_bytes(b'test');self.s.db.attach_recording(ident,audio)
         self.assertEqual(self.s.call('playback',{'call_id':ident}),str(audio))
         ready=threading.Event();release=threading.Event();done=threading.Event()
@@ -113,32 +193,33 @@ class ElectronServiceTests(unittest.TestCase):
         self.assertEqual(self.s.call('call_detail',{'call_id':ident})['call']['transcript'],'测试文字')
         self.s.call('delete_media',{'call_id':ident});self.assertFalse(audio.exists())
 
-    def test_preparation_and_authorization_do_not_share_clearance(self):
-        self.populated()
-        self.s.call('permission', {'contact_id': 1, 'permission': 'pending'})
-        pending = self.s.call('preview', {'contact_id': 1})['plan']['row']
-        self.assertEqual(pending['product_id'], 'TESTA')
-        self.assertEqual(self.s.catalog.options(1), [])
-        self.assertNotIn(1, {r['contact_id'] for r in self.s.call('snapshot', {})['queue']})
-        self.s.call('permission', {'contact_id': 1, 'permission': 'allowed', 'evidence': '测试许可'})
-        self.s.call('make_queue', {})
-        queue_id = next(r['id'] for r in self.s.db.queue() if r['contact_id'] == 1)
-        call_id = self.s.call('start_call', {'queue_id':queue_id,'mode':'manual'})['call_id']
-        self.s.call('consent', {})
-        from product_dialogue import ProductDialogue
-        call = ProductDialogue(self.s.db, self.s.catalog, self.s.profiles, 1, call_id)
-        self.assertTrue(call.authorize(call.initial()))
-        price = call.reply('多少钱')
-        self.assertTrue(call.still_current(price))
-        rows = [list(PRODUCT_HEADERS), ['TESTA',2,'TESTA','推荐介绍','新版介绍','新文档','2021-01-01','2099-01-01','发布','便携'],
-                ['TESTA',2,'TESTA','价格','新版测试价','新文档','2021-01-01','2099-01-01','发布','便携']]
-        self.s.call('import_file',{'kind':'products','path':self.sheet('update',rows)})
-        self.assertFalse(call.authorize(price))
-        updated = call.reply('多少钱')
-        self.assertEqual(updated['text'],'新版测试价')
-        self.assertTrue(call.authorize(updated))
-        self.assertEqual([x['version'] for x in self.s.catalog.history(call_id)], [1,2])
-        self.assertEqual(call.reply('其实我更看重防水')['row']['product_id'],'TESTB')
+    def test_seeded_article_demo_uses_checked_version_and_only_text_receipts(self):
+        folder = self.root/'demo'
+        env = dict(CALL_DESK_SDK_DEMO='1',CALL_DESK_DATA=str(folder),CALL_DESK_SEED_DEMO='1')
+        with patch.dict(os.environ, env), patch('android_phone.dial') as dial, patch('article_dialogue._complete') as cloud:
+            demo = Service(folder)
+            self.addCleanup(demo.op_shutdown,True)
+            state = demo.call('snapshot',{})
+            self.assertTrue(state['article_demo_enabled'])
+            product = next(row for row in state['articles'] if row['purpose']=='product')
+            checked = demo.call('article_check',dict(article_id=product['id'],recipients=[
+                dict(contact_id=r['id'],params={}) for r in state['contacts']]))
+            self.assertTrue(checked['token'],checked['issues'])
+            first = demo.call('article_demo_start',dict(article_token=checked['token']))['call_id']
+            demo.call('mark_connected',{})
+            demo.call('consent',dict(article_authorized=True))
+            demo.call('bot_start',{})
+            reply = demo.call('article_demo_turn',dict(call_id=first,text='标准价是多少？'))['plan']
+            self.assertIn('98',reply['text'])
+            self.assertTrue(reply['citations'])
+            demo.call('finish',dict(outcome='connected'))
+            detail = demo.call('call_detail',dict(call_id=first))
+            self.assertEqual(detail['article']['version'],product['version'])
+            self.assertEqual([row['event'] for row in detail['article']['turns']],['preview','preview'])
+            self.assertFalse(detail['call']['recording'])
+            self.assertNotEqual(demo.call('article_demo_next',{})['call_id'],first)
+            cloud.assert_not_called()
+            dial.assert_not_called()
 
     def test_stdio_and_shared_instance_lock(self):
         env={**os.environ,'CALL_DESK_DATA':str(self.root/'isolated'),'PYTHONDONTWRITEBYTECODE':'1'}
@@ -148,8 +229,12 @@ class ElectronServiceTests(unittest.TestCase):
             self.assertEqual(json.loads(first.stdout.readline())['result']['contacts'],[])
             second=subprocess.run(cmd,input='',capture_output=True,text=True,encoding='utf-8',env=env,timeout=10)
             self.assertNotEqual(second.returncode,0);self.assertEqual(json.loads(second.stdout)['event'],'fatal')
-            stdout,_=first.communicate('{"id":2,"op":"shutdown"}\n',timeout=10)
-            self.assertTrue(json.loads(stdout)['ok']);self.assertEqual(first.returncode,0)
+            stdout,stderr=first.communicate('{"id":2,"op":"unsupported"}\n{"id":3,"op":"shutdown"}\n',timeout=10)
+            error,shutdown=map(json.loads,stdout.splitlines())
+            self.assertFalse(error['ok'])
+            self.assertIn('Traceback',stderr)
+            self.assertIn('ValueError',stderr)
+            self.assertTrue(shutdown['ok']);self.assertEqual(first.returncode,0)
 
 
 if __name__=='__main__':unittest.main()

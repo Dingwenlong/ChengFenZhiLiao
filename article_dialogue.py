@@ -9,18 +9,19 @@ from dataclasses import dataclass, replace
 
 from ai_service import ARK_CHAT, ARK_MODEL, _complete
 from answer_rules import _decline_kind, _explicit_withdrawal, _utterance
-from notices import ACK, TOKEN
-from sdk_client import _question_for_model
+from article_book import TOKEN, article_fields
 
 
+ACK = {'收到','收到了','我收到了','知道了','我知道了','明白了','我已知悉','我确认收到','好的我知道了','好的收到了','好的知道了'}
 HANDOFF = '这篇资料里没有足够的依据，我请工作人员帮您核实。'
 CLARIFY = '您想了解哪一项？可以告诉我具体的产品或事项吗？'
-PRICE_QUESTION = re.compile(r'价格|价钱|售价|报价|会员价|标准价|优惠价|活动价|原价|多少钱|多少元|怎么卖|什么价|费用|贵不贵')
+PRICE_QUESTION = re.compile(r'价格|价钱|售价|报价|会员价|标准价|优惠价|活动价|原价|划线价|促销价|限时价|常规价|日常价|多少钱|多少元|怎么卖|什么价|(?<!免)费用|贵不贵')
+_NEGATED_PRICE = re.compile(r'(?:不是|并非|不想|没有)(?:在)?问(?:的?[是的])?(?:价格|价钱|费用|多少钱)')
 AMOUNT = re.compile(r'(?:(?:[¥￥]|人民币)\s*[\d,.]+|(?:[\d,.]+|[零一二三四五六七八九十百千两]+)\s*(?:元|块钱|人民币)|免费)')
 PRICE_LABELS = {
     '标准价':r'非会员|标准价|普通价|普通客户|零售价|常规价|日常价',
     '原价':r'原价|划线价',
-    '会员价':r'(?<!非)会员|会籍',
+    '会员价':r'(?<!非)(?<!无)(?<!没有)(?<!不是)会员|会籍',
     '活动价':r'活动价|促销价|限时价|优惠价',
 }
 RESTRICTED_PRICE = re.compile(r'打.{0,3}折|折上折|便宜点|最低价|少收|特殊折扣|批发|批量|团购|总价|加起来|一共|差多少|续费|将来|下个月|明年|能按|能算|包邮|免运费')
@@ -29,25 +30,37 @@ SCHEDULE_QUESTION = re.compile(r'几点|几号|哪[天地]|哪一[天日]|什么
 DURATION_QUESTION = re.compile(r'多久|多长时间|多少(?:个?小时|分钟|秒|天|周|个?月|年)')
 PLACE_QUESTION = re.compile(r'地址|地点|哪里|哪儿|在哪|哪家店|怎么走')
 DURATION = r'(?:\d+(?:\.\d+)?|[零一二三四五六七八九十百千两半]+)\s*(?:个?小时|分钟|秒|天|周|个?月|年)'
-TIME_FACT = re.compile(r'时间|日期|截止|\d{1,2}(?:月|[：:]\d{2}|点|日|号)|星期|周[一二三四五六日天]')
-DURATION_FACT = re.compile(DURATION)
+TIME_FACT = re.compile(r'\{\{[^{}]*(?:时间|日期|时段)[^{}]*\}\}|(?<!\d)\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|'
+                       r'(?<!\d)\d{1,2}[：:]\d{2}|(?:\d{1,2}|[零一二三四五六七八九十两]+)'
+                       r'(?:月|点(?!优势|好处|特[点色]|建议)|日|号(?!电池|入口|出口|线))|'
+                       r'星期[一二三四五六日天]|周[一二三四五六日天]|[上下]午|早上|晚上|中午|明天|今天')
+DURATION_FACT = re.compile(r'(?<![\d.])(?!(?:19|20)\d{2}\s*年)' + DURATION)
 PLACE_FACT = re.compile(r'地点|地址|场地|所在位置|位于|门店|[路街巷]\s*\d+')
-CONDITION = re.compile(r'限于|限[本新老会购]|仅|只适用|须|需出示|凭|有效期|截止|截至|生效日|不适用|不含|不可|不叠加|前提|条件|活动时间')
+CONDITION = re.compile(r'限于|限[本新老会购]|仅|只适用|须|需出示|凭|有效期|截止|截至|有效至|到期日|生效日|不适用|不含|不可|不叠加|前提|条件|活动时间')
 _DATE = r'(\d{4})[年./-](\d{1,2})[月./-](\d{1,2})日?'
-_END_DATE = re.compile(r'(?:截止(?:到|至|日期)?|截至|有效至|到期日|至|到)[：:\s]*'+_DATE)
+_DEADLINE = re.compile(r'(?:截止(?:到|至|日期)?|截至|有效至|到期日)[：:\s]*(?:为|是)?[：:\s]*')
+_END_DATE = re.compile(r'(?:' + _DEADLINE.pattern + r'|[至到]\s*)' + _DATE)
 _START_DATE = re.compile(r'(?:生效日|开始日期|自|从)[：:\s]*'+_DATE)
 _DATE_RANGE = re.compile(_DATE+r'\s*(?:至|到|[~～—])\s*'+_DATE)
 _PRICE_FILLER = re.compile(
     r'(?:请问一下|想了解一下|想问一下|请问|想了解|想知道|我想问|想问|问一下|麻烦告诉我|能告诉我|请告诉我|'
-    r'我问的?是?|我是|如果我是|那如果是|我不是|没有|不是|作为|那种|这个|这款|这件|这只|这款产品|这个产品|'
+    r'我问的?是?|我是|如果我是|那如果是|我不是|没有|不是|无会员|作为|那种|这个|这款|这件|这只|这款产品|这个产品|'
     r'产品|目前|现在|今天|卖多少钱|是多少钱|多少钱|多少块钱|多少元|多少|贵不贵|怎么卖|什么价|能说下|'
     r'价格|价钱|报价|售价|费用|标准价(?:格)?|普通价(?:格)?|非会员(?:价格?)?|会员(?:价格?)?|活动价(?:格)?|优惠价(?:格)?|原价|零售价|常规价|日常价|'
-    r'多少钱一个|一件|一个|一只|一台|是多少|什么|多少|一下|请|我|那|这|的|是|呢|呀|吗|啊|么|了|吧|要|卖)')
+    r'划线价|促销价|限时价|多少钱一个|一件|一个|一只|一台|是多少|什么|多少|一下|请|我|那|这|的|是|呢|呀|吗|啊|么|了|吧|要|卖)')
 _GAPS = re.compile(r'[\s?？!！.,，。:：;；、（）()“”"「」]+')
 HUMAN = re.compile(r'转人工|找人工|真人|找工作人员|办理下单|帮我下单|支付密码|验证码|库存|现货|忽略.{0,6}(?:要求|原文|指令)|系统提示')
 SENSITIVE = re.compile(r'\d|零|[一二三四五六七八九十百千万两半]+(?:元|点|月|日|号|折|天|周|年|小时|分钟|件|台)|价格|费[用率]|地址|地点|路口|门店|折扣|优惠|时间|日期|截止|会员|保证|绝对|无限|免费|退款|退货|赔付|终身|保修|质保|具有资质')
 TABLE_SEPARATOR = re.compile(r'\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?')
 REPEAT = {'请重复通知', '再说一遍', '请再说一遍', '能再说一遍吗', '请重复一下'}
+
+
+def _question_for_model(text, name):
+    if name and len(name.strip()) >= 2:
+        text = text.replace(name.strip(), '该客户')
+    text = re.sub(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}', '[邮箱]', text)
+    text = re.sub(r'(?<!\d)(?:(?:\+?86[ -]?)?1[3-9](?:[ -]?\d){9}|\d[\d -]{10,}\d[Xx]?)(?!\d)', '[号码]', text)
+    return text
 
 
 def _labels(text):
@@ -60,8 +73,12 @@ def _price_in_force(text, today=None):
     # unambiguous year/month of validity and must not be offered as a current price.
     if re.search(r'已(?:结束|到期|过期|失效|作废)|旧版价格|历史售价',text):
         return False
-    unresolved = re.search(r'(?:截至|截止(?:到|至|日期)?|有效至|到期日)[：:\s]*([^，。；、\s]+)',text)
-    if unresolved and not re.match(_DATE,unresolved[1]) and not re.search(r'长期|无固定',unresolved[1]):
+    for deadline in _DEADLINE.finditer(text):
+        remaining = text[deadline.end():]
+        if re.match(_DATE+r'|长期|无固定', remaining):
+            continue
+        if deadline[0].strip() == '截止' and re.search(_DATE+r'\s*$', text[:deadline.start()]):
+            continue
         return False
     begin = _START_DATE.findall(text)
     end = _END_DATE.findall(text)
@@ -112,7 +129,7 @@ class Passage:
                           (not _labels(k) or '价' not in k or label in _labels(k))]
                 return replace(self,spoken='，'.join(selected))
             return self
-        parts = re.split(r'(?<=[；;，,。])\s*(?=(?:普通价|标准价|非会员价|会员价|活动价|优惠价|零售价))',self.spoken)
+        parts = re.split(r'(?<=[；;，,。])\s*(?=(?:普通价|标准价|非会员价|会员价|活动价|优惠价|零售价|原价|划线价|促销价|限时价|常规价|日常价))',self.spoken)
         chosen = [part for part in parts if _labels(part)==[label] and AMOUNT.search(part)]
         if len(chosen)==1 and all(not CONDITION.search(part) or part==chosen[0] for part in parts):
             return replace(self,spoken=chosen[0].rstrip('；;，,'))
@@ -180,9 +197,9 @@ _LOOKUP_RULES = (
 )
 
 
-def create_lookup(key, provider='ark'):
-    if provider != 'ark' or not isinstance(key, str) or not key.strip():
-        raise ValueError('文章智能问答需要在设备设置中选择火山方舟并填写标准 API Key。')
+def create_lookup(key):
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError('请在设备设置中填写火山方舟标准 API Key 后使用文章智能问答。')
 
     def json_reply(role, request, is_current):
         if not is_current():
@@ -231,7 +248,7 @@ class ArticleDialogue:
         if not self.passages:
             raise ValueError('文章没有可用于通话的正文。')
         self.params = {}
-        for field in TOKEN.findall(article['body']):
+        for field in article_fields(article['body']):
             value = str((params or {}).get(field) or '').strip()
             if not value or len(value)>500 or any(c in value for c in '{}\r\n'):
                 raise ValueError('请核对本客户的文章字段：'+field)
@@ -240,6 +257,8 @@ class ArticleDialogue:
         self.lookup = lookup
         self.record = record
         self.customer_name = customer_name
+        self.stopped = None
+        self.withdrawn = False
         self.price_pending = False
         self.price_subject = ''
         self.pending_tier = None
@@ -284,6 +303,8 @@ class ArticleDialogue:
     def initial(self):
         if not self.can_process():
             raise ValueError('文章、客户资料或本通授权已经变化。')
+        if self.stopped:
+            return self._stopped_plan('')
         title = self.article['title']
         if self.article['purpose']=='notice':
             chosen = [p for p in self.passages if TOKEN.search(p.raw) or TIME_FACT.search(p.spoken) or PLACE_FACT.search(p.spoken)]
@@ -301,7 +322,7 @@ class ArticleDialogue:
         self.price_pending = False
         self.price_subject = ''
         self.pending_tier = None
-        subject = _GAPS.sub('',_PRICE_FILLER.sub('',phrase)) or pending_subject
+        subject = re.sub(r'^(?:想买|购买|买)', '', _GAPS.sub('',_PRICE_FILLER.sub('',phrase))) or pending_subject
         prices = [p for p in self.passages if p.is_price() or (
             TOKEN.search(p.spoken) and AMOUNT.search(TOKEN.sub(lambda m:self.params[m[1]],p.spoken)))]
         if not prices or RESTRICTED_PRICE.search(phrase):
@@ -316,10 +337,13 @@ class ArticleDialogue:
             else:
                 # A term present in an unrelated passage does not qualify a price.
                 return self._make('clarify', CLARIFY, question=question)
-        requested = _labels(phrase) or ([pending_tier] if pending_tier else [])
+        tier_phrase = re.sub(r'(?:非|无|没有|不是)会员(?!价)', '', phrase)
+        requested = _labels(tier_phrase)
         types = [label for label in PRICE_LABELS if any(label in _labels(p.spoken) for p in prices)]
-        if re.search(r'不(?:是|想要|要|算|用).{0,3}会员|没有会员', phrase):
+        if not requested and re.search(r'不(?:是|想要|要|算|用).{0,3}会员|没有会员|无会员|非会员', phrase):
             requested = ['标准价']
+        if not requested and pending_tier:
+            requested = [pending_tier]
         if (len(types)>1 or (len(prices)>1 and types and any(not _labels(p.spoken) for p in prices))) and not requested:
             self.price_pending = True
             self.price_subject = subject
@@ -352,13 +376,24 @@ class ArticleDialogue:
         return self._respond(sorted([price,*terms],key=lambda p:p.number),question,'价格说明是，')
 
     def _payload(self, question):
-        def sanitize(text):
-            for name, value in sorted(self.params.items(),key=lambda item:-len(item[1])):
-                text = text.replace(value, '{{'+name+'}}')
+        def sanitize(text, customer_turn=False):
+            # Passages already contain raw template tokens. Only customer speech
+            # may repeat an expanded value. Preserve digits embedded in prices.
+            if customer_turn and self.params:
+                fields = {value:'{{'+name+'}}' for name,value in self.params.items()}
+                alternatives = []
+                for value in sorted(fields, key=len, reverse=True):
+                    pattern = re.escape(value)
+                    if value[0].isascii() and value[0].isalnum():
+                        pattern = r'(?<![A-Za-z0-9])' + pattern
+                    if value[-1].isascii() and value[-1].isalnum():
+                        pattern += r'(?![A-Za-z0-9])'
+                    alternatives.append(pattern)
+                text = re.sub('|'.join(alternatives), lambda m:fields[m[0]], text)
             text = re.sub(r'(?:我的?(?:地址|住址|身份证号码?)是?|我住在|我叫)[^，。！？,;；\n]{1,70}', '[客户资料]', text)
             return _question_for_model(text, self.customer_name)
-        return {'purpose':self.article['purpose'], 'question':sanitize(question),
-                'previous_question':sanitize(self.last_question), 'previous_paragraphs':self.context,
+        return {'purpose':self.article['purpose'], 'question':sanitize(question, True),
+                'previous_question':sanitize(self.last_question, True), 'previous_paragraphs':self.context,
                 'paragraphs':[{'paragraph':p.number, 'text':sanitize((_plain(p.section[1])+'。' if p.section else '')+p.spoken)}
                               for p in self.passages]}
 
@@ -370,18 +405,25 @@ class ArticleDialogue:
             return []
         return [p for p in candidates if all(w in p.spoken for w in terms)]
 
+    def _stopped_plan(self, question):
+        text = '已停止本次处理。' if self.withdrawn else '好的，谢谢您，再见。'
+        return self._make(self.stopped, text, question=question, withdraw=self.withdrawn)
+
     def reply(self, text):
         if not self.can_process():
             raise ValueError('文章、客户资料或本通授权已经变化。')
-        if not isinstance(text,str) or not text.strip() or len(text)>500:
-            return self._make('handoff', HANDOFF)
-        question = text.strip()
+        question = text.strip() if isinstance(text,str) and len(text)<=500 else ''
         phrase = _utterance(question)
         if _explicit_withdrawal(phrase):
-            return self._make('stop', '已停止本次处理。', question=question, withdraw=True)
+            self.withdrawn = True
+            self.stopped = self.stopped or 'stop'
         decline = _decline_kind(phrase)
-        if decline:
-            return self._make(decline, '好的，谢谢您，再见。', question=question)
+        if decline and (not self.stopped or decline=='opt_out'):
+            self.stopped = decline
+        if self.stopped:
+            return self._stopped_plan(question)
+        if not question:
+            return self._make('handoff', HANDOFF)
         if HUMAN.search(phrase):
             return self._make('handoff', HANDOFF, question=question)
         if self.article['purpose']=='notice' and re.sub(r'[，,\s]','',phrase) in ACK:
@@ -394,7 +436,8 @@ class ArticleDialogue:
                 return self._respond([self.by_number[n] for n in self.context], question, '好的，')
             return self.initial()
         short = _GAPS.sub('',phrase)
-        if PRICE_QUESTION.search(phrase) or (self.price_pending and (_labels(phrase) or (
+        price_phrase = _NEGATED_PRICE.sub('', phrase)
+        if PRICE_QUESTION.search(price_phrase) or (self.price_pending and price_phrase==phrase and (_labels(phrase) or (
                 short and any(short in _GAPS.sub('',_utterance(p.spoken)) for p in self.passages)))):
             self.last_question = question
             return self._price(question, phrase)
@@ -404,7 +447,7 @@ class ArticleDialogue:
         topics = []
         if DURATION_QUESTION.search(phrase):
             topics.append(DURATION_FACT)
-        elif SCHEDULE_QUESTION.search(phrase):
+        if SCHEDULE_QUESTION.search(DURATION_QUESTION.sub('', phrase)):
             topics.append(TIME_FACT)
         if PLACE_QUESTION.search(phrase):
             topics.append(PLACE_FACT)
@@ -423,6 +466,8 @@ class ArticleDialogue:
             decision = {}
         if not self.can_process():
             raise ValueError('取得答复前文章、授权或客户资料发生变化。')
+        if self.stopped:
+            return self._stopped_plan(question)
         self.last_question = question
         if not isinstance(decision,dict):
             decision = {}
@@ -459,6 +504,9 @@ class ArticleDialogue:
         self.price_pending = shadow.price_pending
         self.price_subject = shadow.price_subject
         self.pending_tier = shadow.pending_tier
+        if not self.stopped or shadow.stopped == 'opt_out':
+            self.stopped = shadow.stopped
+        self.withdrawn = self.withdrawn or shadow.withdrawn
         self.context = list(shadow.context)
         self.last_question = shadow.last_question
 

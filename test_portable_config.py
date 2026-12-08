@@ -29,9 +29,20 @@ class PortableSettingsTests(unittest.TestCase):
             self.assertFalse(pc.SECRETS.intersection(saved))
             self.assertNotIn('not-for-distribution', file.read_text(encoding='utf8'))
             self.assertNotIn('rtc_app_id', saved)
-            self.assertEqual((saved['audio_transport'],saved['inference_provider'],saved['rtc_budget']), ('rtc','ark',10000))
+            self.assertEqual((saved['audio_transport'],saved['rtc_budget']), ('rtc',10000))
             self.assertFalse(saved['auto_analyze'])
             with self.assertRaises(FileExistsError):pc.write_template(file)
+
+    def test_previous_provider_and_credential_are_removed_on_save(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/pc.FILENAME
+            raw = dict(schema_version=1, caller_name='预约中心', inference_provider='openai', openai_key='retired')
+            file.write_text(json.dumps(raw),encoding='utf8')
+            saved = pc.load(file)
+            self.assertEqual(saved, {'caller_name':'预约中心'})
+            pc.save(file,saved)
+            self.assertNotIn('retired',file.read_text(encoding='utf8'))
+            self.assertNotIn('inference_provider',file.read_text(encoding='utf8'))
 
     def test_failed_write_preserves_last_working_snapshot_and_cleans_staging(self):
         with tempfile.TemporaryDirectory() as directory:

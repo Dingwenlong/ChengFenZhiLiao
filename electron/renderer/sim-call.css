@@ -1,31 +1,207 @@
-/* 模拟通话：应用内语音对话，无需真实手机通话。 */
-.sim-call{display:flex;flex-direction:column;gap:14px;min-height:0;flex:1 1 0;max-width:980px;margin-inline:auto;width:100%}
-.sim-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
-.sim-head h2{font-size:clamp(20px,1.8vw,26px);letter-spacing:-.02em}
-.sim-head p{color:var(--muted);font-size:13px;margin-top:4px}
-.sim-phase{flex:none;border:1px solid var(--line);border-radius:999px;padding:5px 13px;font-size:12px;background:var(--surface);white-space:nowrap}
-.sim-phase.phase-ringing{border-color:#b9b9b9;font-weight:600}
-.sim-phase.phase-speaking{border-color:#8f8f8f;font-weight:600}
-.sim-phase.phase-ended{color:var(--muted)}
-.sim-setup{display:grid;gap:4px;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:18px 20px}
-.sim-actions{display:flex;gap:10px;margin-top:8px}
-.sim-thread{flex:1 1 0;min-height:180px;overflow:auto;overscroll-behavior:contain;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:14px 16px}
-.sim-thread article{border-left:2px solid #d2d2d2;padding:6px 10px;margin-bottom:10px}
-.sim-thread article.customer{border-left-color:#4a4a4a}
-.sim-question{font-size:13px;color:#4f4f4f;margin-bottom:4px}
-.sim-answer{font-size:14px;line-height:1.65;overflow-wrap:anywhere}
-.sim-thread small{display:block;margin-top:4px;font-size:11px;color:var(--muted)}
-.sim-empty{color:var(--muted);font-size:13px;padding:18px 4px}
-.sim-ended{border-left:2px solid #8f8f8f;background:#f1f1f1;padding:9px 12px;font-size:13px}
-.sim-heard{font-size:12px;color:var(--muted)}
-.sim-controls{display:flex;align-items:center;flex-wrap:wrap;gap:9px}
-.sim-say{display:flex;align-items:center;gap:8px;flex:1 1 260px;min-width:0}
-.sim-say input{flex:1;min-width:0}
-.sim-error{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:600;color:#333}
-@media(max-width:720px){
-  .sim-head{flex-direction:column}
-  .sim-controls .btn{flex:1 1 auto}
+/* ==========================================================================
+   模拟通话 · Studio Voice Rehearsal
+   ========================================================================== */
+
+.sim-call {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+  flex: 1 1 0;
+  max-width: 980px;
+  margin-inline: auto;
+  width: 100%;
 }
-@media(forced-colors:active){
-  .sim-phase,.sim-thread,.sim-setup,.sim-ended{border-color:CanvasText}
+
+.sim-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+.sim-head h2 {
+  font-size: clamp(21px, 1.8vw, 26px);
+  letter-spacing: -0.02em;
+}
+.sim-head p {
+  color: var(--muted);
+  font-size: 13px;
+  margin-top: 4px;
+}
+
+/* Semantic Phase Pill */
+.sim-phase {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  padding: 5px 14px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-soft);
+  background: var(--surface);
+  white-space: nowrap;
+  box-shadow: 0 1px 2px rgba(28, 32, 30, 0.04);
+}
+.sim-phase::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--subtle);
+}
+.sim-phase.phase-ringing {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
+}
+.sim-phase.phase-ringing::before { background: var(--warn); }
+
+.sim-phase.phase-listening {
+  color: var(--info);
+  background: var(--info-soft);
+  border-color: var(--info-line);
+}
+.sim-phase.phase-listening::before { background: var(--info); }
+
+.sim-phase.phase-speaking {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--ok-line);
+}
+.sim-phase.phase-speaking::before { background: var(--accent); }
+
+.sim-phase.phase-ended {
+  color: var(--muted);
+  background: var(--surface-subtle);
+  border-color: var(--line);
+}
+
+.sim-setup {
+  display: grid;
+  gap: 6px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
+  padding: 20px 24px;
+}
+.sim-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+/* Conversational Thread */
+.sim-thread {
+  flex: 1 1 0;
+  min-height: 180px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sim-thread article {
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  background: var(--surface-subtle);
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+  padding: 11px 14px;
+  margin: 0;
+}
+.sim-thread article.customer {
+  border-left-color: var(--info);
+  background: #f3f7fa;
+  border-color: #d6e4ef;
+}
+.sim-question {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--info);
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed rgba(34, 88, 132, 0.22);
+}
+.sim-answer {
+  font-size: 14px;
+  line-height: 1.72;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.sim-thread small {
+  display: block;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.sim-empty {
+  color: var(--muted);
+  font-size: 13.5px;
+  padding: 24px 8px;
+  text-align: center;
+}
+.sim-ended {
+  border-left: 3px solid var(--warn);
+  background: var(--warn-soft);
+  color: var(--warn);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 550;
+}
+.sim-heard {
+  font-size: 12.5px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid #cce0d9;
+  border-radius: 8px;
+  padding: 6px 12px;
+}
+
+.sim-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-card);
+  padding: 12px 14px;
+}
+.sim-say {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.sim-say input { flex: 1; min-width: 0; }
+.sim-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--danger);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-line);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
+@media (max-width: 720px) {
+  .sim-head { flex-direction: column; }
+  .sim-controls .btn { flex: 1 1 auto; }
+}
+@media (forced-colors: active) {
+  .sim-phase, .sim-thread, .sim-setup, .sim-ended { border-color: CanvasText; }
 }

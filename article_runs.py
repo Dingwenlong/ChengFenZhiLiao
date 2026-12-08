@@ -40,30 +40,21 @@ WHEN NEW.recording='' AND NEW.transcript='' AND NEW.analysis='{}'
  AND (NEW.outcome<>'active' OR NEW.recording_consent=0)
 BEGIN
     DELETE FROM article_turns WHERE call_id=NEW.id;
+    UPDATE article_receipts SET suggested_quote='',confirmed_quote='' WHERE call_id=NEW.id;
     UPDATE daily_queue SET params_json='{}',article_basis=NULL WHERE id=NEW.queue_id AND article_id IS NOT NULL;
 END;
 """
 
 
-def member_basis(db, person, title, day, fields):
-    # Only an unambiguous appointment of the same name can supply suggested fields.
-    sources = db.execute("""SELECT q.id,q.params_json FROM daily_queue q
-        WHERE q.contact_id=? AND q.day=? AND q.purpose='notice' AND q.article_id IS NULL
-        AND q.status='queued' AND (SELECT name FROM notice_versions WHERE code=q.notice_code
-        ORDER BY version DESC LIMIT 1)=? ORDER BY q.id""", (person['id'], day, title)).fetchall() if fields else []
-    values = json.loads(sources[0]['params_json']) if len(sources) == 1 else {}
-    suggestions = {k:str(values[k]) for k in fields if k in values}
-    if '姓名' in fields and person['name']:
-        suggestions['姓名'] = person['name']
-    basis = digest([list(person), [[s['id'], s['params_json']] for s in sources]])
-    return basis, suggestions
+def task_signature(article_id, version, person, params):
+    return digest([article_id, version, list(person), params])
 
 
 PERSON = 'SELECT id,name,phone,permission,evidence,permission_updated_at FROM contacts'
 
 
 def current_task(db, qid, revision):
-    row = db.execute("""SELECT q.*,v.title,v.fields,v.purpose AS version_purpose,a.enabled,a.current_version
+    row = db.execute("""SELECT q.*,v.purpose AS version_purpose,a.enabled,a.current_version
         FROM daily_queue q JOIN articles a ON a.id=q.article_id JOIN article_versions v
         ON v.article_id=q.article_id AND v.version=q.article_version WHERE q.id=?""", (qid,)).fetchone()
     if not row or not row['enabled'] or row['article_version'] != row['current_version'] or row['purpose'] != row['version_purpose']:
@@ -71,8 +62,7 @@ def current_task(db, qid, revision):
     person = db.execute(PERSON+' WHERE id=?', (row['contact_id'],)).fetchone()
     if not person or person['permission'] != 'allowed' or not person['evidence'].strip():
         return False
-    basis, _ = member_basis(db, person, row['title'], row['day'], json.loads(row['fields']))
-    actual = digest([row['article_id'], row['article_version'], basis, json.loads(row['params_json'])])
+    actual = task_signature(row['article_id'], row['article_version'], person, json.loads(row['params_json']))
     return actual == row['article_basis'] == revision
 
 
@@ -88,20 +78,16 @@ class ArticleRuns:
         day = date.today().isoformat()
         with self.store._db() as db:
             people = db.execute(PERSON+" WHERE permission='allowed' AND trim(evidence)<>'' ORDER BY id").fetchall()
-            queued = {r[0] for r in db.execute("""SELECT q.contact_id FROM daily_queue q WHERE q.day=? AND q.status='queued'
-                AND q.purpose=? AND (q.article_id=? OR (q.article_id IS NULL AND (q.purpose='product' OR
-                (SELECT name FROM notice_versions WHERE code=q.notice_code ORDER BY version DESC LIMIT 1)=?)))""",
-                (day,article['purpose'],article_id,article['title']))}
             existing = {r['contact_id']:r for r in db.execute('SELECT * FROM daily_queue WHERE day=? AND article_id=?',(day,article_id))}
             result = []
             for p in people:
                 prior = existing.get(p['id'])
                 if prior and prior['status'] != 'queued':
                     continue
-                _, params = member_basis(db,p,article['title'],day,article['fields'])
+                params = {'姓名': p['name']} if '姓名' in article['fields'] and p['name'] else {}
                 if prior and prior['article_version'] == article['version']:
                     params.update(json.loads(prior['params_json']))
-                result.append(dict(contact_id=p['id'],name=p['name'],phone=p['phone'],scheduled=p['id'] in queued,params=params))
+                result.append(dict(contact_id=p['id'],name=p['name'],phone=p['phone'],scheduled=bool(prior),params=params))
             return result
 
     def _review(self, db, article, recipients, day):
@@ -115,7 +101,7 @@ class ArticleRuns:
             block('本批名单','请选择 1 至 300 位客户。','调整本批名单。')
             return issues, [], ''
         checked, fingerprints, seen = [], [], set()
-        existing = {r[0] for r in db.execute('SELECT DISTINCT contact_id FROM daily_queue WHERE day=?',(day,))}
+        existing = {r[0] for r in db.execute("SELECT DISTINCT contact_id FROM daily_queue WHERE day=? AND (article_id IS NOT NULL OR status <> 'queued')",(day,))}
         for item in recipients:
             cid = item.get('contact_id') if isinstance(item,dict) else None
             if type(cid) is not int or cid in seen:
@@ -142,8 +128,7 @@ class ArticleRuns:
                                (day,cid,article['id'])).fetchone()
             if prior and prior['status'] != 'queued':
                 block(name,'今天已处理过这篇文章。','移除此客户以避免重复外呼。')
-            basis, _ = member_basis(db,person,article['title'],day,article['fields'])
-            signature = digest([article['id'],article['version'],basis,params])
+            signature = task_signature(article['id'], article['version'], person, params)
             checked.append(dict(contact_id=cid,phone=person['phone'],params=params,signature=signature))
             fingerprints.append([cid,signature,list(prior) if prior else None])
         if len(existing | seen) > 300:
@@ -182,15 +167,14 @@ class ArticleRuns:
             for p in people:
                 cid, params, signature = p['contact_id'],encode(p['params']),p['signature']
                 old = db.execute('SELECT id FROM daily_queue WHERE day=? AND contact_id=? AND article_id=?',(day,cid,aid)).fetchone()
-                code, case = ('article-'+str(aid),day) if purpose=='notice' else ('','')
                 if old:
                     qid = old['id']
-                    db.execute('UPDATE daily_queue SET article_batch_id=?,article_version=?,article_basis=?,params_json=?,purpose=?,notice_code=?,case_ref=? WHERE id=?',
-                               (batch,version,signature,params,purpose,code,case,qid))
+                    db.execute('UPDATE daily_queue SET article_batch_id=?,article_version=?,article_basis=?,params_json=?,purpose=? WHERE id=?',
+                               (batch,version,signature,params,purpose,qid))
                 else:
-                    qid = db.execute("""INSERT INTO daily_queue(day,contact_id,status,purpose,notice_code,case_ref,
+                    qid = db.execute("""INSERT INTO daily_queue(day,contact_id,status,purpose,
                         params_json,article_id,article_version,article_batch_id,article_basis)
-                        VALUES(?,?,'queued',?,?,?,?,?,?,?,?)""",(day,cid,purpose,code,case,params,aid,version,batch,signature)).lastrowid
+                        VALUES(?,?,'queued',?,?,?,?,?,?)""",(day,cid,purpose,params,aid,version,batch,signature)).lastrowid
                 tasks.append((qid,cid,p['phone'],purpose,signature))
         self.checked = None
         return tasks
@@ -200,7 +184,7 @@ class ArticleRuns:
             n.suggested_quote,n.confirmed_quote,n.confirmed_at,n.follow_up FROM calls c
             JOIN daily_queue q ON c.queue_id=q.id JOIN article_versions v
             ON q.article_id=v.article_id AND v.version=q.article_version
-            LEFT JOIN notice_receipts n ON n.call_id=c.id WHERE c.id=?""",(call_id,)).fetchone()
+            LEFT JOIN article_receipts n ON n.call_id=c.id WHERE c.id=?""",(call_id,)).fetchone()
         if not row:
             return None
         result = dict(row)
@@ -212,10 +196,12 @@ class ArticleRuns:
         return result
 
     def record(self, call_id, event, plan):
+        if call_id <= self.store.historical_call_limit:
+            return False
         with self.store._db(write=True) as db:
-            row = db.execute("""SELECT c.queue_id,c.phone_ended_at,c.outcome,c.recording_consent,c.sdk_consent_at,q.article_basis FROM calls c
+            row = db.execute("""SELECT c.queue_id,c.phone_ended_at,c.outcome,c.recording_consent,c.article_consent_at,q.article_basis FROM calls c
                 JOIN daily_queue q ON q.id=c.queue_id WHERE c.id=?""",(call_id,)).fetchone()
-            if not row or not row['article_basis'] or not row['recording_consent'] or not row['sdk_consent_at']:
+            if not row or not row['article_basis'] or not row['recording_consent'] or not row['article_consent_at']:
                 return False
             if event!='interrupted' and (row['outcome']!='active' or row['phone_ended_at'] or
                                           not current_task(db,row['queue_id'],row['article_basis'])):
@@ -224,5 +210,5 @@ class ArticleRuns:
                 VALUES(?,?,?,?,?,?,?,?)""",(call_id,plan['turn_id'],event,_now(),plan['text'],plan.get('question',''),
                     plan.get('quote',''),encode(plan.get('citations',[]))))
             if event=='ack' and plan.get('quote'):
-                db.execute('UPDATE notice_receipts SET suggested_quote=? WHERE call_id=?',(plan['quote'],call_id))
+                db.execute('UPDATE article_receipts SET suggested_quote=? WHERE call_id=?',(plan['quote'],call_id))
             return True

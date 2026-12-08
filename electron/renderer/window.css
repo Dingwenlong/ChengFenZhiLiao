@@ -1,23 +1,45 @@
 /* Keep desktop chrome outside the scrollable workspace. */
 :root {
-  --header-height: 68px;
-  --scroll-thumb: #b2b2b2;
-  --scroll-thumb-hover: #888888;
-  --scroll-thumb-active: #626262;
+  --header-height: 66px;
+  --scroll-thumb: #c6bfb2;
+  --scroll-thumb-hover: #a59d8d;
+  --scroll-thumb-active: #7f786a;
 }
+
 html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
 .app-shell { height: 100%; min-height: 0; overflow: hidden; }
+
 .global-nav {
   height: var(--header-height);
   min-height: var(--header-height);
-  padding-inline: clamp(20px,3.5vw,60px) 0;
-  gap: clamp(12px,2.2vw,40px);
+  padding-inline: clamp(20px, 3.2vw, 56px) 0;
+  gap: clamp(12px, 2.2vw, 38px);
   user-select: none;
   app-region: drag;
   -webkit-app-region: drag;
 }
+
+/* Subtle global busy indicator along header bottom edge (100ms feedback). */
+.app-shell[aria-busy="true"] .global-nav::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: linear-gradient(90deg, transparent 0%, var(--accent) 45%, #489782 65%, transparent 100%);
+  background-size: 42% 100%;
+  background-repeat: no-repeat;
+  animation: busy-sweep 1.25s ease-in-out infinite;
+  pointer-events: none;
+}
+@keyframes busy-sweep {
+  from { background-position: -45% 0; }
+  to { background-position: 145% 0; }
+}
+
 .global-nav .brand { flex: 0 0 auto; }
-.brand-wave { display: block; }
+.brand-wave { display: block; border-radius: 6px; box-shadow: 0 0 0 1px var(--ok-line); }
 .brand-wave-bars > rect {
   transform-box: fill-box;
   transform-origin: center;
@@ -28,13 +50,15 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
 .brand-wave-bars > :nth-child(4) { animation-delay: -820ms; }
 .brand-wave-bars > :nth-child(5) { animation-delay: -390ms; }
 @keyframes brand-wave-rise {
-  from { transform: scaleY(.45); fill: #909090; }
-  to { transform: scaleY(1.35); fill: #000; }
+  from { transform: scaleY(0.45); fill: #6da394; }
+  to { transform: scaleY(1.35); fill: var(--accent); }
 }
+
 @media (prefers-reduced-motion: reduce) {
   .brand-wave-bars > rect { animation: none; }
-  .brand-mark[data-running="true"] .brand-wave { border-bottom: 2px solid currentColor; }
+  .brand-mark[data-running="true"] .brand-wave { border-bottom: 2px solid var(--accent); }
 }
+
 .global-nav nav, .global-nav button, .window-controls {
   app-region: no-drag;
   -webkit-app-region: no-drag;
@@ -43,21 +67,24 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
 .app-utilities {
   margin-left: auto;
   display: flex;
-  gap: 5px;
+  gap: 6px;
   align-items: center;
+  padding-right: 6px;
 }
 .app-utilities .settings-btn { margin-left: 0; }
 .call-outcomes { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+
+/* Native Windows-style top-right window controls */
 .window-controls {
   align-self: flex-start;
   flex: 0 0 auto;
   display: flex;
   gap: 0;
-  color: #414141;
+  color: var(--ink-soft);
 }
-.window-controls[data-focused=false] { color: #777777; }
+.window-controls[data-focused=false] { color: var(--subtle); }
 .window-action {
-  width: 43px;
+  width: 44px;
   height: 34px;
   padding: 0;
   display: grid;
@@ -66,11 +93,12 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
   border-radius: 0;
   color: inherit;
   background: transparent;
+  transition: background-color 0.12s ease, color 0.12s ease;
 }
-.window-action:hover { background: #e6e6e6; color: var(--ink); }
-.window-action:active { background: #d8d8d8; }
-.window-close:hover { color: white; background: #303030; }
-.window-close:active { color: white; background: #151515; }
+.window-action:hover { background: var(--surface-hover); color: var(--ink); }
+.window-action:active { background: var(--line); }
+.window-close:hover { color: #ffffff; background: #c93b32; }
+.window-close:active { color: #ffffff; background: #a72d25; }
 .window-action:focus-visible { outline-offset: -3px; }
 .handoff { flex: 0 0 auto; }
 
@@ -81,7 +109,7 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
-  padding-bottom: clamp(16px,2.6vh,32px);
+  padding-bottom: clamp(16px, 2.4vh, 28px);
 }
 .page-tools, .tabs-row, .rehearsal-right > .sub-head, .ask { flex: 0 0 auto; }
 .rehearsal-right > .sub-head { justify-content: flex-end; }
@@ -89,7 +117,7 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
   flex: 1 1 0;
   height: auto;
   min-height: 0;
-  grid-template-rows: minmax(0,1fr);
+  grid-template-rows: minmax(0, 1fr);
 }
 .index-panel, .rehearsal-right { min-height: 0; overflow: hidden; }
 .index-panel > .search, .index-panel > select { flex-shrink: 0; }
@@ -104,9 +132,9 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
 .settings-grid select, .settings-grid input { max-width: 100%; }
 .scrim { top: var(--header-height); }
 .dialog { max-height: 100%; }
-.app-shell:has(.scrim) .global-nav :is(nav,.app-utilities) { pointer-events: none; }
+.app-shell:has(.scrim) .global-nav :is(nav, .app-utilities) { pointer-events: none; }
 
-/* A wider hit target surrounds the narrow, inset thumb. */
+/* Refined warm inset scrollbars */
 *::-webkit-scrollbar { width: 10px; height: 10px; }
 *::-webkit-scrollbar-track, *::-webkit-scrollbar-corner { background: transparent; }
 *::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
@@ -121,12 +149,12 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
 *::-webkit-scrollbar-thumb:hover { background-color: var(--scroll-thumb-hover); border-width: 2px; }
 *::-webkit-scrollbar-thumb:active { background-color: var(--scroll-thumb-active); border-width: 2px; }
 
-@media (max-width:900px) {
+@media (max-width: 900px) {
   .global-nav { padding-left: 18px; gap: 12px; }
   .global-nav nav button { padding-inline: 10px; }
   .window-action { width: 36px; }
 }
-@media (max-width:730px) {
+@media (max-width: 730px) {
   :root { --header-height: 56px; }
   .global-nav { padding-left: 10px; gap: 7px; }
   .global-nav .brand { gap: 6px; font-size: 15px; }
@@ -137,9 +165,7 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
   .global-nav nav button { padding: 7px; font-size: 13px; }
   .window-action { width: 29px; height: 31px; }
 }
-/* At large zoom or an unusually short work area, stack both columns into a
-   single scrolling page instead of leaving unusably short internal panes. */
-@media (max-width:640px), (max-height:520px) {
+@media (max-width: 640px), (max-height: 520px) {
   .page-body { display: block; overflow: hidden auto; }
   .page-body > .library-split, .page-body > .rehearsal { display: block; height: auto; }
   .index-panel, .rehearsal-left { border-right: 0; border-bottom: 1px solid var(--line); }
@@ -147,7 +173,7 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
   .reader, .rehearsal-left, .rehearsal-right, .settings-grid { overflow: visible; }
   .chat-area { min-height: 80px; max-height: 50vh; }
 }
-@media (forced-colors:active) {
+@media (forced-colors: active) {
   .window-action { color: ButtonText; }
   .window-action:hover { color: HighlightText; background: Highlight; forced-color-adjust: none; }
   * { scrollbar-color: auto; }

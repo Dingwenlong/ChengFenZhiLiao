@@ -1,8 +1,38 @@
+// Wait for an in-flight SDK join to settle before acknowledging leave to the host.
+export function listenForRoom(port,createContext,connect){
+  let context,room,joining,closed=false;
+  port.listen(async message=>{
+    if(closed)return;
+    try{
+      if(message.type==='leave'){
+        closed=true;
+        try{await joining;}finally{
+          try{await room?.close();}finally{
+            try{await context?.close();}finally{port.report({type:'left'});}
+          }
+        }
+      }else if(message.type==='join'&&!joining){
+        context=createContext();
+        joining=connect(context,message,()=>closed).then(result=>{room=result;});
+        await joining;
+      }else room?.command(message);
+    }catch{if(!closed)port.report({type:'error'});}
+  });
+}
+
+export function pcmSamples(pcm){
+  if(typeof pcm!=='string'||!pcm)return null;
+  let decoded;
+  try{decoded=atob(pcm);}catch{return null;}
+  if(!decoded.length||decoded.length%2)return null;
+  return new Int16Array(Uint8Array.from(decoded,v=>v.charCodeAt(0)).buffer);
+}
+
 // Only custom tracks cross these two SDK peers. No browser microphone, loudspeaker or camera is opened.
 export async function joinAudioRoom(sdk,context,config,report,isClosed){
   const {rtc,main,audio,external,manual}=sdk;
   const peers={};
-  let published=false,ready=false,closing=false,turn='',reply=null;
+  let published=false,ready=false,closing=false,cleanup,turn='',reply=null;
   const nextStart={phone:0};
   const alive=()=>!closing&&!isClosed();
   const send=m=>{if(alive())report(m);};
@@ -12,14 +42,15 @@ export async function joinAudioRoom(sdk,context,config,report,isClosed){
     if(reply){reply.onended=null;try{reply.stop();}catch{}reply.disconnect();reply=null;}
   }
   async function close(){
-    if(closing)return;
+    if(closing)return cleanup;
     closing=true;abort();
-    await Promise.allSettled(Object.values(peers).map(async p=>{
+    cleanup=Promise.allSettled(Object.values(peers).map(async p=>{
       if(p.player){p.player.pause();p.player.srcObject=null;}
       p.reader?.disconnect();p.node?.disconnect();p.quiet?.disconnect();p.clock?.stop();
       p.destination.stream.getTracks().forEach(t=>t.stop());
       try{await p.engine.leaveRoom();}finally{rtc.destroyEngine(p.engine);}
     }));
+    await cleanup;
   }
   async function subscribe(role,other,event){
     if(!alive())return;
@@ -43,6 +74,7 @@ export async function joinAudioRoom(sdk,context,config,report,isClosed){
       // is driven by PortAudio. The muted element never feeds the system speakers.
       p.player=new Audio();p.player.muted=true;p.player.srcObject=stream;
       await p.player.play();
+      if(!alive())return;
       p.reader=context.createMediaStreamSource(stream);
       p.node=new AudioWorkletNode(context,'remote-pcm');
       p.quiet=context.createGain();p.quiet.gain.value=0;
@@ -83,8 +115,8 @@ export async function joinAudioRoom(sdk,context,config,report,isClosed){
     if(!alive())throw Error('closed');
   }catch(e){await close();throw e;}
   function source(role,pcm){
-    const raw=Uint8Array.from(atob(pcm),v=>v.charCodeAt(0));
-    const samples=new Int16Array(raw.buffer);
+    const samples=pcmSamples(pcm);
+    if(!samples)return null;
     const buffer=context.createBuffer(1,samples.length,16000);
     const channel=buffer.getChannelData(0);
     for(let i=0;i<samples.length;i++)channel[i]=samples[i]/32768;
@@ -94,11 +126,15 @@ export async function joinAudioRoom(sdk,context,config,report,isClosed){
   return {close,command(m){
     if(!alive()||!ready)return;
     if(m.type==='input'){
-      const node=source('phone',m.pcm),at=Math.max(context.currentTime+.012,nextStart.phone);
+      const node=source('phone',m.pcm);
+      if(!node)return;
+      const at=Math.max(context.currentTime+.012,nextStart.phone);
       if(at-context.currentTime>.65){fail();return;}
       nextStart.phone=at+node.buffer.duration;node.onended=()=>node.disconnect();node.start(at);
     }else if(m.type==='reply'){
-      abort();turn=m.turn;reply=source('agent',m.pcm);
+      const node=source('agent',m.pcm);
+      if(!node)return;
+      abort();turn=m.turn;reply=node;
       reply.onended=()=>{if(turn===m.turn)send({type:'sent',turn});};reply.start(context.currentTime+.045);
     }else if(m.type==='abort'&&m.turn===turn)abort();
   }};

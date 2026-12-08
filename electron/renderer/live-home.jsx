@@ -1,9 +1,9 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {Check, ChevronDown, Circle, FileText, Hand, Headphones, Inbox, MessageCircle, Phone, PhoneOutgoing, Play, Square, Volume2, X} from 'lucide-react';
-import {Btn,mask,request,readError} from './shared';
+import {Btn,request,readError} from './shared';
 import VoicePicker,{portrait} from './voice-picker';
 import './live-home.css';
-import SdkDialogue from './sdk-dialogue';
+import ArticleDemo from './article-demo';
 import {phoneAttention} from './call-controls';
 import ArticleBatch from './article-batch';
 
@@ -27,7 +27,7 @@ const clockLabel = d=> {const t=new Date(d);return Number.isNaN(t.getTime())?'':
 
 function ActivityFigure({s,controls,refresh}) {
   const runtime=s.runtime, selected=s.active?.voice_id||s.voice_id;
-  const voice=s.voices.find(v=>v.id===selected);
+  const voice=s.voices.find(v=>v.id===selected)||s.voices[0];
   const attention=phoneAttention(s.active);
   const phase=attention?.phase||(poses[runtime?.phase]?runtime.phase:'idle');
   const [menu,setMenu]=useState(false),[preview,setPreview]=useState(null);
@@ -50,7 +50,7 @@ function ActivityFigure({s,controls,refresh}) {
         {menu&&<div className="pose-options" role="group" aria-label="预览数字人动作">{previewPhases.map(k=><button key={k} type="button" onClick={()=>{setPreview(k);setMenu(false);trigger.current?.focus()}}>{poses[k].label}{(preview||phase)===k&&<Check size={14}/>}</button>)}</div>}
       </div>}
     </div>
-    <div className="portrait-stage"><div key={selected+pose.image} className="portrait-in"><img className={'character pose-'+pose.motion} src={portrait(selected,pose.image)} alt={voice.name+' · '+pose.label} draggable="false"/></div></div>
+    <div className="portrait-stage"><div key={selected+pose.image} className="portrait-in"><img className={'character pose-'+pose.motion} src={portrait(voice.id,pose.image)} alt={voice.name+' · '+pose.label} draggable="false"/></div></div>
     <div className="human-caption"><div className={'state-seal state-'+(preview||phase)}><Icon size={23} strokeWidth={1.5}/></div>
       <div aria-live="polite"><span>{voice.tone} · {preview?'动作预览':'实时状态'}</span><strong>{preview?pose.label:actual}</strong></div>
       {preview?<button type="button" className="return-live" onClick={()=>setPreview(null)} title="结束预览，显示真实状态" aria-label="返回实时状态"><X size={17}/></button>:<div className={'signal signal-'+phase} aria-hidden="true">{Array.from({length:9},(_,i)=><i key={i} style={{'--n':i,'--h':`${[6,10,18,12,24,16,9,13,6][i]}px`}}/>)}</div>}
@@ -66,37 +66,11 @@ function Metrics({stats}){
   })}</dl>;
 }
 
-function BatchControl({s,dialog,act,refresh,notify}){
+function BatchControl({s,act,refresh,notify}){
   const running=Boolean(s.unattended?.enabled);
   const [preparing,setPreparing]=useState(false);
   const [stopping,setStopping]=useState(false);
   const stopLock=useRef(false);
-  function legacyStart(){
-    act(async()=>{
-      const current=await refresh();
-      if(current.unattended?.enabled||current.active)throw Error('请先处理当前通话。');
-      const rows=current.queue.filter(row=>row.status==='queued'&&!row.article_id);
-      if(!rows.length)throw Error('今日没有待拨任务。请先在客户资料中安排排期。');
-      const notices=rows.filter(row=>row.purpose==='notice').length;
-      const names=new Map(current.notices.filter(row=>row.effective_status==='有效').map(row=>[row.code,row.name]));
-      dialog({
-        needsIdle:true,title:'开始无人值守',confirm:'开始拨打',
-        hint:<>
-          今日待拨含 {rows.length-notices} 项产品推荐、{notices} 项客户通知。工作台逐通拨打符合条件的号码，接通后先说明来电身份并征询本通授权。成交仍由坐席核实。
-          <span className="batch-preview" role="list" tabIndex={0} aria-label="本批待拨任务">
-            {rows.map(row=><span role="listitem" key={row.id}><b>{[row.name,mask(row.phone)].filter(Boolean).join(' ')}</b><span>{row.purpose==='notice'?[names.get(row.notice_code)||row.notice_code,row.case_ref].filter(Boolean).join(' · '):'产品推荐'}</span></span>)}
-          </span>
-        </>,
-        fields:[
-          {key:'caller_name',label:'来电单位或服务名称',required:true,initial:current.settings.caller_name||''},
-          ...(notices?[{key:'notice_scope_checked',type:'checkbox',label:'已逐项核实现有联系许可涵盖本批客户通知',note:'仅勾选后才拨打本批通知任务。'}]:[]),
-          {key:'record_calls',type:'checkbox',label:'在客户同意后录音'},
-          {key:'consent_note',label:'录音补充告知（可选）',note:'可填写真实的资料保存期限等内容，系统会在询问授权时播报。',when:v=>v.record_calls},
-        ],
-        submit:v=>request('unattended_start',{caller_name:v.caller_name.trim(),notice_scope_checked:!!v.notice_scope_checked,record_calls:!!v.record_calls,consent_note:v.record_calls?(v.consent_note||'').trim():''}),
-      });
-    });
-  }
   async function stop(){
     if(stopLock.current)return;
     stopLock.current=true;setStopping(true);
@@ -105,10 +79,10 @@ function BatchControl({s,dialog,act,refresh,notify}){
     finally{stopLock.current=false;setStopping(false);}
   }
   return <><Btn kind={running?'primary':'plain'} icon={running?Square:Play} disabled={stopping||(!running&&Boolean(s.active))}
-    onClick={running?stop:()=>setPreparing(true)}>{stopping?'正在停止…':running?'停止无人值守':s.sdk_demo_enabled?'模拟拨前检查':'开始无人值守'}</Btn>
-    {s.sdk_demo_model==='fixture'&&!s.active&&s.article_demo_remaining>0&&
+    onClick={running?stop:()=>setPreparing(true)}>{stopping?'正在停止…':running?'停止无人值守':s.article_demo_enabled?'模拟拨前检查':'开始无人值守'}</Btn>
+    {s.article_demo_enabled&&!s.active&&s.article_demo_remaining>0&&
       <Btn kind="primary" onClick={()=>act(()=>request('article_demo_next'))}>下一通模拟</Btn>}
-    {preparing&&!running&&!s.active&&<ArticleBatch s={s} close={()=>setPreparing(false)} legacy={legacyStart} refresh={refresh} notify={notify}/>}</>;
+    {preparing&&!running&&!s.active&&<ArticleBatch s={s} close={()=>setPreparing(false)} refresh={refresh} notify={notify}/>}</>;
 }
 
 function EventLog({logs,control,operatorStatus}){
@@ -120,14 +94,14 @@ function EventLog({logs,control,operatorStatus}){
   </section>;
 }
 
-export default function LiveHome({s,controls,refresh,act,dialog,notify}){
+export default function LiveHome({s,controls,refresh,act,notify}){
   return (
     <main className="live-home" aria-labelledby="nav-live">
       <section className="live-left">
         <Metrics stats={s.stats}/>
-        <SdkDialogue s={s} refresh={refresh}/>
-        <EventLog logs={s.logs || []} operatorStatus={s.sdk_demo_enabled?'':s.unattended?.status}
-          control={(!s.sdk_demo_enabled||s.sdk_demo_model==='fixture')&&<BatchControl {...{s,act,dialog,refresh,notify}}/>}/>
+        {s.article_demo_enabled && <ArticleDemo key={s.active?.id||0} s={s} refresh={refresh}/>}
+        <EventLog logs={s.logs || []} operatorStatus={s.article_demo_enabled?'':s.unattended?.status}
+          control={<BatchControl {...{s,act,refresh,notify}}/>}/>
       </section>
       <ActivityFigure s={s} controls={controls} refresh={refresh}/>
     </main>

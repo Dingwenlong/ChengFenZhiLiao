@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from auto_calls import Handset
 from electron_service import Service
 from phone_watch import Observation
+from test_article_fixtures import allow_sample_contacts, begin_task
 
 
 class PhoneMonitorService(unittest.TestCase):
@@ -18,11 +19,8 @@ class PhoneMonitorService(unittest.TestCase):
         self.s=Service(root,lambda *event:self.events.append(event))
         self.addCleanup(self.s.op_shutdown,True)
         self.s.op_settings(audio_transport='local')
-        contacts=root/'contacts.csv'
-        contacts.write_text('手机号\n13800000001\n',encoding='utf-8-sig')
-        self.s.op_import_file('contacts',str(contacts))
-        self.s.op_permission(1,'allowed','合成测试');self.s.op_make_queue()
-        self.cid=self.s.op_start_call(1,'manual')['call_id']
+        task, = allow_sample_contacts(self.s, 1)
+        self.cid = begin_task(self.s, task)
         self.h=Handset(Mock(hangup_sent=False));self.s.handset=self.h
         self.s.serial='synthetic-only'
 

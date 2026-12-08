@@ -97,9 +97,7 @@ def local_voices():
     return set(LOCAL_SPEAKERS.get(local_engine(), {}))
 
 
-def _config(folder, engine):
-    import sherpa_onnx
-
+def _config(folder, sherpa_onnx):
     rules = ','.join(str(folder/name) for name in RULES if (folder/name).is_file())
     vits = sherpa_onnx.OfflineTtsVitsModelConfig(model=str(folder/'model.onnx'), lexicon=str(folder/'lexicon.txt'),
                                                  tokens=str(folder/'tokens.txt'))
@@ -125,11 +123,12 @@ def _level(pcm):
 
 
 def _local(text, voice_id, speed=None):
-    import sherpa_onnx
     global _engine, _engine_key
 
     engine = local_engine()
-    speaker = LOCAL_SPEAKERS.get(engine, {}).get(voice_id)
+    if not engine:
+        raise ValueError('本机音色模型缺失，请使用完整发行包或运行音色准备脚本。')
+    speaker = LOCAL_SPEAKERS[engine].get(voice_id)
     if speaker is None:
         raise ValueError('该音色仅支持 Fish Audio 云端合成，请切换语音服务或改用「清禾」。')
     folder = model_dir()
@@ -143,7 +142,11 @@ def _local(text, voice_id, speed=None):
         if _engine is None or _engine_key != key:
             if not (folder / 'model.onnx').is_file():
                 raise ValueError('本机音色模型缺失，请使用完整发行包或运行音色准备脚本。')
-            config = _config(folder, engine)
+            try:
+                import sherpa_onnx
+            except ImportError as exc:
+                raise ValueError('本机语音合成组件缺失，请使用完整发行包。') from exc
+            config = _config(folder, sherpa_onnx)
             if not config.validate():
                 raise ValueError('本机音色模型不完整，请重新解压发行包。')
             try:

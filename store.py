@@ -4,8 +4,10 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import re
 import sqlite3
+import tempfile
 import unicodedata
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta
@@ -35,6 +37,15 @@ def normalize_phone(raw):
     return value if re.fullmatch(r"1[3-9][0-9]{9}", value) else None
 
 
+_QUEUE_COLUMNS = """
+    id INTEGER PRIMARY KEY, day TEXT NOT NULL,
+    contact_id INTEGER NOT NULL REFERENCES contacts(id),
+    status TEXT NOT NULL CHECK(status IN ('queued','active','done')),
+    purpose TEXT NOT NULL DEFAULT 'product' CHECK(purpose IN ('product','notice')),
+    params_json TEXT NOT NULL DEFAULT '{}',
+    article_id INTEGER, article_version INTEGER, article_batch_id INTEGER, article_basis TEXT
+"""
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS contacts (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
@@ -48,12 +59,7 @@ CREATE TABLE IF NOT EXISTS permissions_history (
     id INTEGER PRIMARY KEY, contact_id INTEGER NOT NULL REFERENCES contacts(id),
     permission TEXT NOT NULL, evidence TEXT NOT NULL, changed_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS daily_queue (
-    id INTEGER PRIMARY KEY, day TEXT NOT NULL,
-    contact_id INTEGER NOT NULL REFERENCES contacts(id),
-    status TEXT NOT NULL CHECK(status IN ('queued','active','done')),
-    UNIQUE(day,contact_id)
-);
+CREATE TABLE IF NOT EXISTS daily_queue (""" + _QUEUE_COLUMNS + """);
 CREATE INDEX IF NOT EXISTS queue_by_contact_day ON daily_queue(contact_id,day);
 CREATE TABLE IF NOT EXISTS calls (
     id INTEGER PRIMARY KEY, queue_id INTEGER UNIQUE NOT NULL REFERENCES daily_queue(id),
@@ -63,8 +69,26 @@ CREATE TABLE IF NOT EXISTS calls (
     recording TEXT NOT NULL DEFAULT '', transcript TEXT NOT NULL DEFAULT '',
     analysis TEXT NOT NULL DEFAULT '{}', analysis_updated_at TEXT
 );
-CREATE UNIQUE INDEX IF NOT EXISTS only_one_active ON calls(outcome) WHERE outcome='active';
 CREATE INDEX IF NOT EXISTS calls_by_contact ON calls(contact_id);
+CREATE TABLE IF NOT EXISTS articles (
+           id INTEGER PRIMARY KEY, current_version INTEGER NOT NULL,
+           enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS article_versions (
+           article_id INTEGER NOT NULL REFERENCES articles(id), version INTEGER NOT NULL,
+           title TEXT NOT NULL, body TEXT NOT NULL, purpose TEXT NOT NULL CHECK(purpose IN ('product','notice')),
+           source TEXT NOT NULL, fields TEXT NOT NULL, created_at TEXT NOT NULL,
+           PRIMARY KEY (article_id,version));
+CREATE TABLE IF NOT EXISTS article_receipts (
+    call_id INTEGER PRIMARY KEY REFERENCES calls(id), scope_checked_at TEXT NOT NULL,
+    suggested_quote TEXT NOT NULL DEFAULT '', confirmed_at TEXT,
+    confirmed_quote TEXT NOT NULL DEFAULT '', follow_up INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS article_workspace (
+    id INTEGER PRIMARY KEY CHECK(id=1), historical_call_limit INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pending_recording_deletions (
+    call_id INTEGER NOT NULL REFERENCES calls(id), path TEXT NOT NULL, PRIMARY KEY(call_id,path)
+);
 CREATE TABLE IF NOT EXISTS call_facts (
     call_id INTEGER NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
     field TEXT NOT NULL, value_json TEXT NOT NULL,
@@ -76,7 +100,21 @@ CREATE TABLE IF NOT EXISTS running_log (
     message TEXT NOT NULL, call_id INTEGER, contact_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS running_log_time ON running_log(at);
+CREATE INDEX IF NOT EXISTS running_log_by_call ON running_log(call_id);
+CREATE INDEX IF NOT EXISTS permission_history_by_contact ON permissions_history(contact_id);
 """
+
+
+@contextmanager
+def open_db(path, write=False):
+    with closing(sqlite3.connect(path, timeout=8, isolation_level=None)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA foreign_keys=ON")
+        if write:
+            db.execute("BEGIN IMMEDIATE")
+        with db:
+            yield db
 
 
 class Store:
@@ -85,13 +123,78 @@ class Store:
     def __init__(self, root):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
-        self.path = self.root / "calls.sqlite3"
-        with self._db() as db:
-            db.executescript(_SCHEMA)
-            from notice_schema import migrate_queue, NOTICE_SCHEMA
-            migrate_queue(db)
-            db.executescript(NOTICE_SCHEMA)
-        with self._db(write=True) as db:
+        self.path, self.historical_call_limit = self._open_workspace()
+
+    def _open_workspace(self):
+        original = self.root / 'calls.sqlite3'
+        upgraded = self.root / 'calls-articles.sqlite3'
+        # Each filename is published only after its complete database is closed.
+        # Other app instances may discover a published workspace at any point.
+        path = upgraded if upgraded.exists() else original
+        source = None
+        if path.exists():
+            uri = path.resolve().as_uri() + '?mode=ro'
+            source = sqlite3.connect(uri, uri=True, timeout=8)
+        try:
+            if source is not None:
+                has_marker = source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='article_workspace'").fetchone()
+                marker = source.execute('SELECT historical_call_limit FROM article_workspace WHERE id=1').fetchone() if has_marker else None
+                if marker:
+                    return path, marker[0]
+                if path == upgraded:
+                    raise ValueError('文章工作库标识无效，请核对数据目录。')
+            destination = upgraded if source is not None else original
+            # Use SQLite backup so committed pages in the source WAL are included.
+            # Never run migrations, recovery, or journal-mode changes on the source.
+            with tempfile.TemporaryDirectory(prefix='.article-db-', dir=self.root) as directory:
+                staged = Path(directory) / 'workspace.sqlite3'
+                with closing(sqlite3.connect(staged, isolation_level=None)) as db:
+                    db.row_factory = sqlite3.Row
+                    if source is not None:
+                        source.backup(db)
+                    limit = self._initialize(db, historical=source is not None)
+                    # Set WAL once, before concurrent readers and writers can open it.
+                    db.execute('PRAGMA journal_mode=WAL')
+                try:
+                    if os.name == 'nt':
+                        staged.rename(destination)  # Windows rename never replaces an existing file.
+                    else:
+                        os.link(staged, destination)
+                except FileExistsError:
+                    # A second process finished preparing the same database.
+                    return self._open_workspace()
+            return destination, limit
+        finally:
+            if source is not None:
+                source.close()
+
+    @staticmethod
+    def _initialize(db, historical):
+        # This connection only ever addresses a private, unpublished database.
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        limit = db.execute('SELECT coalesce(max(id),0) FROM calls').fetchone()[0] if 'calls' in tables else 0
+        if historical and 'daily_queue' in tables:
+            db.execute('PRAGMA foreign_keys=OFF')
+            # Keep the old queue IDs referenced by calls. New article tasks can
+            # share a day and have no dependency on notification-template codes.
+            cols = {r['name'] for r in db.execute('PRAGMA table_info(daily_queue)')}
+            archive = [col for col in ('case_ref','notice_code') if col in cols]
+            extra = ''.join(", " + col + " TEXT NOT NULL DEFAULT ''" for col in archive)
+            db.execute('CREATE TABLE article_queue_upgrade (' + _QUEUE_COLUMNS + extra + ')')
+            common = [r['name'] for r in db.execute('PRAGMA table_info(article_queue_upgrade)') if r['name'] in cols]
+            names = ','.join(common)
+            db.execute(f'INSERT INTO article_queue_upgrade ({names}) SELECT {names} FROM daily_queue')
+            # These previous triggers write to retired tables on every call update.
+            for trigger in ('clear_article_details','clear_notice_details','sdk_turns_wipe',
+                            'product_reply_wipe','approved_reply_log_wipe'):
+                db.execute('DROP TRIGGER IF EXISTS '+trigger)
+            db.execute('DROP TABLE daily_queue')
+            db.execute('ALTER TABLE article_queue_upgrade RENAME TO daily_queue')
+            db.execute('DROP INDEX IF EXISTS only_one_active')
+        db.executescript(_SCHEMA)
+        db.execute('PRAGMA foreign_keys=ON')
+        db.execute('BEGIN IMMEDIATE')
+        with db:
             columns = {r["name"] for r in db.execute("PRAGMA table_info(calls)")}
             if "dialed_at" not in columns:
                 db.execute("ALTER TABLE calls ADD COLUMN dialed_at TEXT")
@@ -105,8 +208,11 @@ class Store:
                     WHERE outcome='connected' OR recording_consent_at IS NOT NULL""")
             if "converted" not in columns:
                 db.execute("ALTER TABLE calls ADD COLUMN converted INTEGER NOT NULL DEFAULT 0 CHECK(converted IN (0,1))")
-            if 'sdk_consent_at' not in columns:
-                db.execute('ALTER TABLE calls ADD COLUMN sdk_consent_at TEXT')
+            if 'article_consent_at' not in columns:
+                db.execute('ALTER TABLE calls ADD COLUMN article_consent_at TEXT')
+                if historical and 'sdk_consent_at' in columns:
+                    db.execute('''UPDATE calls SET article_consent_at=sdk_consent_at WHERE sdk_consent_at IS NOT NULL
+                                  AND queue_id IN (SELECT id FROM daily_queue WHERE article_id IS NOT NULL)''')
             if 'seat_confirmed_connection_at' not in columns:
                 db.execute('ALTER TABLE calls ADD COLUMN seat_confirmed_connection_at TEXT')
             if 'purpose' not in columns:
@@ -118,7 +224,9 @@ class Store:
                 if column not in columns:
                     db.execute(f'ALTER TABLE calls ADD COLUMN {column} TEXT')
             if 'inference_provider' not in columns:
-                db.execute("ALTER TABLE calls ADD COLUMN inference_provider TEXT NOT NULL DEFAULT 'openai'")
+                db.execute("ALTER TABLE calls ADD COLUMN inference_provider TEXT NOT NULL DEFAULT 'ark'")
+                if limit:
+                    db.execute("UPDATE calls SET inference_provider='openai' WHERE id<=?",(limit,))
             if 'audio_transport' not in columns:
                 db.execute("ALTER TABLE calls ADD COLUMN audio_transport TEXT NOT NULL DEFAULT 'local'")
             db.execute('''CREATE TABLE IF NOT EXISTS connection_defaults(
@@ -130,22 +238,32 @@ class Store:
             db.execute('''CREATE TABLE IF NOT EXISTS voice_defaults(
                 id INTEGER PRIMARY KEY CHECK(id=1), voice_id TEXT NOT NULL, provider TEXT NOT NULL)''')
             db.execute("CREATE INDEX IF NOT EXISTS calls_dialed_at ON calls(dialed_at)")
+            db.execute("CREATE INDEX IF NOT EXISTS calls_by_contact_purpose ON calls(contact_id,purpose)")
+            db.execute("""CREATE INDEX IF NOT EXISTS queue_by_contact_article
+                          ON daily_queue(contact_id,purpose,article_id,day)""")
 
-    @contextmanager
+            db.execute("CREATE INDEX IF NOT EXISTS queue_day ON daily_queue(day,contact_id)")
+            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS queue_article_day ON daily_queue(day,contact_id,article_id)
+                          WHERE article_id IS NOT NULL""")
+            db.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS only_one_active ON calls(outcome) WHERE outcome='active' AND id>{limit}")
+            if historical and 'notice_receipts' in tables:
+                fields = ('scope_checked_at','suggested_quote','confirmed_at','confirmed_quote','follow_up')
+                available = {r['name'] for r in db.execute('PRAGMA table_info(notice_receipts)')}
+                defaults = ("c.started_at","''","NULL","''","0")
+                if 'call_id' in available:
+                    values = ','.join('n.'+field if field in available else default for field,default in zip(fields,defaults))
+                    db.execute(f"""INSERT OR IGNORE INTO article_receipts(call_id,{','.join(fields)})
+                        SELECT c.id,{values} FROM calls c JOIN daily_queue q ON q.id=c.queue_id
+                        JOIN notice_receipts n ON n.call_id=c.id WHERE q.article_id IS NOT NULL AND c.purpose='notice'""")
+            db.execute('INSERT OR REPLACE INTO article_workspace(id,historical_call_limit) VALUES(1,?)',(limit,))
+        return limit
+
+    def _require_editable(self, call_id):
+        if call_id <= self.historical_call_limit:
+            raise ValueError('历史通话记录仅供查阅。')
+
     def _db(self, write=False):
-        with closing(sqlite3.connect(self.path, timeout=8, isolation_level=None)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA foreign_keys=ON")
-            if write:
-                db.execute("BEGIN IMMEDIATE")
-            try:
-                yield db
-                if write:
-                    db.commit()
-            except Exception:
-                if write:
-                    db.rollback()
-                raise
+        return open_db(self.path, write)
 
     def import_file(self, path):
         path = Path(path)
@@ -209,7 +327,7 @@ class Store:
             return [dict(r) for r in rows]
 
     def search_contacts(self, keyword="", day="", permission="", status=""):
-        """List notice cases separately alongside each customer's latest product task."""
+        """List contacts with their article tasks, including unscheduled contacts."""
         if not all(isinstance(value, str) for value in (keyword, day, permission, status)):
             raise ValueError("搜索条件格式不正确。")
         if permission not in ("", "pending", "allowed", "blocked") or status not in ("", "queued", "active", "done"):
@@ -220,23 +338,17 @@ class Store:
                     raise ValueError
             except ValueError:
                 raise ValueError("排期请使用 YYYY-MM-DD。") from None
-            join_queue = "JOIN daily_queue q ON q.contact_id=c.id AND q.day=:day"
-        else:
-            # An undialed customer can appear on lists for more than one day.
-            join_queue = """LEFT JOIN daily_queue q ON q.contact_id=c.id AND (q.purpose='notice' OR q.article_id IS NOT NULL OR q.id=(
-                SELECT latest.id FROM daily_queue latest
-                WHERE latest.contact_id=c.id AND latest.purpose='product' AND latest.article_id IS NULL ORDER BY latest.day DESC LIMIT 1
-            ))"""
         params = {"keyword": keyword.strip(), "day": day, "permission": permission, "status": status}
         with self._db() as db:
-            rows = db.execute(f"""
+            rows = db.execute("""
                 SELECT c.id, c.name, c.phone, c.permission, c.evidence,
                        q.id AS queue_id, q.day AS scheduled_day, q.status AS queue_status,
-                       q.purpose,q.notice_code,q.case_ref,q.params_json,q.article_id,q.article_version,
-                       COALESCE((SELECT n.name FROM calls a JOIN notice_receipts n ON n.call_id=a.id WHERE a.queue_id=q.id),
-                           (SELECT v.name FROM notice_versions v WHERE v.code=q.notice_code ORDER BY version DESC LIMIT 1)) AS notice_name
-                FROM contacts c {join_queue}
+                       q.purpose,q.article_id,q.article_version,v.title AS article_title
+                FROM contacts c LEFT JOIN daily_queue q ON q.contact_id=c.id
+                  AND q.article_id IS NOT NULL AND (:day='' OR q.day=:day)
+                LEFT JOIN article_versions v ON v.article_id=q.article_id AND v.version=q.article_version
                 WHERE (instr(c.name,:keyword)>0 OR instr(c.phone,:keyword)>0)
+                  AND (:day='' OR q.id IS NOT NULL)
                   AND (:permission='' OR c.permission=:permission)
                   AND (:status='' OR q.status=:status)
                 ORDER BY c.id,q.day DESC,q.id
@@ -287,46 +399,25 @@ class Store:
         db.execute("INSERT INTO permissions_history(contact_id,permission,evidence,changed_at) VALUES(?,?,?,?)",
                    (contact_id, permission, evidence, at))
         if permission != "allowed":
-            db.execute("DELETE FROM daily_queue WHERE contact_id=? AND status='queued'", (contact_id,))
-
-    def make_queue(self, limit=300):
-        limit = min(300, max(0, int(limit)))
-        day = _today()
-        with self._db(write=True) as db:
-            existing = db.execute("SELECT count(DISTINCT contact_id) FROM daily_queue WHERE day=?", (day,)).fetchone()[0]
-            eligibility = """c.permission='allowed' AND trim(c.evidence)<>''
-                AND NOT EXISTS (SELECT 1 FROM daily_queue q WHERE q.day=:day AND q.contact_id=c.id AND q.purpose='product' AND q.article_id IS NULL)
-                AND NOT EXISTS (SELECT 1 FROM calls a JOIN daily_queue old ON old.id=a.queue_id
-                    WHERE a.contact_id=c.id AND a.purpose='product' AND old.article_id IS NULL)"""
-            same_day = "EXISTS(SELECT 1 FROM daily_queue q WHERE q.day=:day AND q.contact_id=c.id)"
-            same = db.execute(f"""INSERT INTO daily_queue(day,contact_id,status)
-                SELECT :day,c.id,'queued' FROM contacts c WHERE {eligibility} AND {same_day}""",{'day':day}).rowcount if limit else 0
-            result = db.execute(f"""
-                INSERT INTO daily_queue(day,contact_id,status)
-                SELECT :day,c.id,'queued' FROM contacts c WHERE {eligibility} AND NOT {same_day}
-                ORDER BY c.id LIMIT :remaining
-            """, {'day':day,'remaining':max(0,limit-existing)})
-            return same + result.rowcount
+            db.execute("DELETE FROM daily_queue WHERE contact_id=? AND status='queued' AND article_id IS NOT NULL", (contact_id,))
 
     def queue(self):
         with self._db() as db:
             rows = db.execute("""
                 SELECT q.*,c.name,c.phone FROM daily_queue q JOIN contacts c ON c.id=q.contact_id
-                WHERE q.day=? ORDER BY q.id
+                WHERE q.day=? AND q.article_id IS NOT NULL ORDER BY q.id
             """, (_today(),))
             return [dict(r) for r in rows]
 
     def start_call(self, queue_id, *, scope_checked=False, revision=None, voice=(None,None,None),
-                   inference_provider='openai', audio_transport='local',expected_number=None,expected_target=None,cancellation=None,article_demo=False):
+                   inference_provider='ark', audio_transport='local',expected_number=None,expected_target=None,cancellation=None,article_demo=False):
         with self._db(write=True) as db:
-            if db.execute("SELECT 1 FROM calls WHERE outcome='active'").fetchone():
+            if db.execute("SELECT 1 FROM calls WHERE outcome='active' AND id>?", (self.historical_call_limit,)).fetchone():
                 raise ValueError("已有进行中的通话，请先登记结果。")
             q = db.execute("""
                 SELECT q.contact_id,q.purpose,q.article_id,q.article_version,c.phone FROM daily_queue q JOIN contacts c ON c.id=q.contact_id
                 WHERE q.id=? AND q.day=? AND q.status='queued' AND c.permission='allowed'
-                    AND trim(c.evidence)<>'' AND (q.article_id IS NOT NULL OR q.purpose='notice' OR NOT EXISTS (
-                        SELECT 1 FROM calls a JOIN daily_queue old ON old.id=a.queue_id
-                        WHERE a.contact_id=c.id AND a.purpose='product' AND old.article_id IS NULL))
+                    AND trim(c.evidence)<>'' AND q.article_id IS NOT NULL
             """,(queue_id,_today())).fetchone()
             if not q:
                 raise ValueError("该任务已处理、已到期或客户尚未同意营销电话。")
@@ -335,31 +426,15 @@ class Store:
             if expected_target and (q['contact_id'],q['phone'],q['purpose'])!=expected_target:
                 raise ValueError('本批任务对象发生变化，请重新审阅名单。')
             at=_now()
-            article = None
-            if q['article_id'] is not None:
-                from article_runs import current_task
-                if not expected_target or not current_task(db,queue_id,revision):
-                    raise ValueError('文章或客户资料已变化，请重新检查文章批次。')
-                article=db.execute('SELECT title,source,body FROM article_versions WHERE article_id=? AND version=?',
-                                   (q['article_id'],q['article_version'])).fetchone()
+            from article_runs import current_task
+            if inference_provider != 'ark' or not expected_target or not current_task(db,queue_id,revision):
+                raise ValueError('文章或客户资料已变化，请重新检查文章批次。')
+            if q['purpose']=='notice' and scope_checked is not True:
+                raise ValueError('请先核实现有许可覆盖该通知事项。')
+            call_id = db.execute('''INSERT INTO calls(queue_id,contact_id,started_at,outcome,purpose,voice_id,voice_provider,voice_reference,inference_provider,audio_transport)
+                                 VALUES(?,?,?,'active',?,?,?,?,?,?)''',(queue_id,q['contact_id'],at,q['purpose'],*voice,inference_provider,audio_transport)).lastrowid
             if q['purpose']=='notice':
-                if scope_checked is not True:raise ValueError('请先核实现有许可覆盖该通知事项。')
-                from notices import task_preview, signature, dump
-                if article:
-                    notice=dict(code='article-'+str(q['article_id']),version=q['article_version'],name=article['title'],
-                                source=article['source'],body=article['body'],faqs={})
-                    notice_signature=revision
-                else:
-                    notice=task_preview(db,queue_id)
-                    notice_signature=signature(notice)
-                    if revision is not None and notice_signature!=revision:
-                        raise ValueError('通知或客户字段已经更新，请重新核对拨前预览。')
-            call_id = db.execute('''INSERT INTO calls(queue_id,contact_id,started_at,purpose,voice_id,voice_provider,voice_reference,inference_provider,audio_transport)
-                                 VALUES(?,?,?,?,?,?,?,?,?)''',(queue_id,q['contact_id'],at,q['purpose'],*voice,inference_provider,audio_transport)).lastrowid
-            if q['purpose']=='notice':
-                db.execute('''INSERT INTO notice_receipts(call_id,code,version,name,source,body,faqs,signature,scope_checked_at)
-                    VALUES(?,?,?,?,?,?,?,?,?)''',(call_id,notice['code'],notice['version'],notice['name'],notice['source'],
-                    notice['body'],dump(notice['faqs']),notice_signature,at))
+                db.execute('INSERT INTO article_receipts(call_id,scope_checked_at) VALUES(?,?)',(call_id,at))
             db.execute("UPDATE daily_queue SET status='active' WHERE id=?", (queue_id,))
             self._log(db,"call","开始准备本次联系。",call_id,q["contact_id"])
             if expected_target:self._log(db,'call','已准备文章模拟通话。' if article_demo else '按坐席启动的无人值守批次拨打。',call_id,q['contact_id'])
@@ -377,6 +452,7 @@ class Store:
             cls._log(db,"call","已确认接通。",call["id"],call["contact_id"])
 
     def mark_call(self, call_id, connected=False):
+        self._require_editable(call_id)
         with self._db(write=True) as db:
             call=db.execute("SELECT * FROM calls WHERE id=? AND outcome='active'",(call_id,)).fetchone()
             if not call: raise ValueError("当前通话已经结束。")
@@ -385,6 +461,7 @@ class Store:
                 db.execute('UPDATE calls SET seat_confirmed_connection_at=COALESCE(seat_confirmed_connection_at,?) WHERE id=?',(_now(),call_id))
 
     def mark_phone(self,call_id,state,cause=''):
+        self._require_editable(call_id)
         with self._db(write=True) as db:
             call=db.execute("SELECT * FROM calls WHERE id=? AND outcome='active' AND phone_ended_at IS NULL",(call_id,)).fetchone()
             if not call:return
@@ -425,12 +502,13 @@ class Store:
 
     @staticmethod
     def _record_notice_result(db, call_id, action, quote, follow_up):
-        db.execute('''UPDATE notice_receipts SET confirmed_at=?,confirmed_quote=?,follow_up=? WHERE call_id=?''',
+        db.execute('''UPDATE article_receipts SET confirmed_at=?,confirmed_quote=?,follow_up=? WHERE call_id=?''',
                    (_now() if action=='confirm' else None,quote if action=='confirm' else '',int(follow_up),call_id))
 
     def confirm_sale(self,call_id):
+        self._require_editable(call_id)
         with self._db(write=True) as db:
-            call=db.execute("""SELECT contact_id,converted FROM calls WHERE id=? AND purpose='product'
+            call=db.execute("""SELECT a.contact_id,a.converted FROM calls a JOIN daily_queue q ON q.id=a.queue_id WHERE a.id=? AND a.purpose='product' AND q.article_id IS NOT NULL
                                AND connected_at IS NOT NULL AND ended_at IS NOT NULL AND outcome<>'active'""",(call_id,)).fetchone()
             if not call:raise ValueError('请选择已接通且已结束的产品推荐记录。')
             if not call['converted']:
@@ -438,8 +516,9 @@ class Store:
                 self._log(db,'sale','坐席已在通话记录中核实成交。',call_id,call['contact_id'])
 
     def review_notice(self,call_id,notice_result):
+        self._require_editable(call_id)
         with self._db(write=True) as db:
-            call=db.execute("SELECT a.* FROM calls a JOIN notice_receipts n ON n.call_id=a.id WHERE a.id=? AND a.outcome<>'active' AND n.body<>''",
+            call=db.execute("SELECT a.* FROM calls a JOIN article_receipts n ON n.call_id=a.id JOIN daily_queue q ON q.id=a.queue_id WHERE a.id=? AND a.outcome<>'active' AND q.article_basis IS NOT NULL",
                             (call_id,)).fetchone()
             if not call:raise ValueError('请选择已结束且保留通知内容的记录。')
             action,quote=self.check_notice_result(call,notice_result,bool(call['connected_at']))
@@ -448,6 +527,7 @@ class Store:
             self._log(db,'notice','坐席已核对通知结果。',call_id,call['contact_id'])
 
     def finish_call(self, call_id, outcome, converted=False, connected=None, notice_result=None):
+        self._require_editable(call_id)
         with self._db(write=True) as db:
             call = db.execute("SELECT * FROM calls WHERE id=? AND outcome='active'", (call_id,)).fetchone()
             if not call:
@@ -471,18 +551,24 @@ class Store:
     def recover_interrupted(self):
         """An explicit user reconciliation after an unclean shutdown."""
         with self._db(write=True) as db:
-            db.execute("UPDATE notice_receipts SET follow_up=1 WHERE call_id IN (SELECT id FROM calls WHERE outcome='active')")
+            active = "SELECT id FROM calls WHERE outcome='active' AND id>?"
+            args = (self.historical_call_limit,)
+            db.execute(f"UPDATE article_receipts SET follow_up=1 WHERE call_id IN ({active})", args)
             db.execute("UPDATE daily_queue SET status='done' WHERE id IN "
-                       "(SELECT queue_id FROM calls WHERE outcome='active')")
-            return db.execute("UPDATE calls SET ended_at=?,outcome='interrupted' WHERE outcome='active'",
-                              (_now(),)).rowcount
+                       "(SELECT queue_id FROM calls WHERE outcome='active' AND id>?)",args)
+            return db.execute("UPDATE calls SET ended_at=?,outcome='interrupted' WHERE outcome='active' AND id>?",
+                              (_now(),self.historical_call_limit)).rowcount
 
-    @staticmethod
-    def _call_row(row):
+    def _call_row(self, row):
         if row is None:
             raise ValueError("通话记录不存在。")
         result = dict(row)
-        result["analysis"] = json.loads(result["analysis"])
+        try:
+            analysis = json.loads(result['analysis'] or '{}')
+        except (TypeError, ValueError):
+            analysis = {}
+        result['analysis'] = analysis if isinstance(analysis,dict) else {}
+        result['historical'] = result['id'] <= self.historical_call_limit
         return result
 
     def calls(self):
@@ -495,19 +581,24 @@ class Store:
             return self._call_row(db.execute("SELECT a.*,c.name,c.phone FROM calls a JOIN contacts c ON c.id=a.contact_id WHERE a.id=?", (call_id,)).fetchone())
 
     def can_stream(self,call_id,contact_id):
+        if call_id <= self.historical_call_limit:
+            return False
         with self._db() as db:
             return db.execute('''SELECT 1 FROM calls a JOIN contacts c ON c.id=a.contact_id
                 WHERE a.id=? AND c.id=? AND a.outcome='active' AND a.phone_ended_at IS NULL AND a.recording_consent=1
                 AND c.permission='allowed' AND c.evidence<>'' ''',(call_id,contact_id)).fetchone() is not None
 
     def may_ask_consent(self,call_id):
+        if call_id <= self.historical_call_limit:
+            return False
         with self._db() as db:
             return bool(db.execute("""SELECT 1 FROM calls a JOIN contacts c ON c.id=a.contact_id
                 WHERE a.id=? AND a.outcome='active' AND a.phone_connected_at IS NOT NULL AND a.phone_ended_at IS NULL
                 AND c.permission='allowed' AND trim(c.evidence)<>''""",(call_id,)).fetchone())
 
-    def set_recording_consent(self, call_id, *, sdk_authorized=False, fish_authorized=False,
-                              sdk_provider='openai', rtc_authorized=False, ark_analysis_authorized=False, verbal=None):
+    def set_recording_consent(self, call_id, *, article_authorized=False, fish_authorized=False,
+                              rtc_authorized=False, ark_analysis_authorized=False, verbal=None):
+        self._require_editable(call_id)
         with self._db(write=True) as db:
             call=db.execute("SELECT * FROM calls WHERE id=? AND outcome='active'",(call_id,)).fetchone()
             if not call or call['phone_ended_at']: raise ValueError("只能为进行中的通话登记录音同意。")
@@ -518,21 +609,19 @@ class Store:
                 prompt,quote,record,post=verbal
                 db.execute('UPDATE calls SET automated_consent_prompt=?,automated_consent_quote=?,automated_record=?,automated_post=? WHERE id=?',
                            (prompt,quote,int(record),int(post),call_id))
-            if sdk_authorized and sdk_provider!=call['inference_provider']:
-                raise ValueError('模型授权与本通选定的服务商不符。')
             if rtc_authorized and call['audio_transport']!='rtc':
                 raise ValueError('本通未选择火山 RTC。')
             if ark_analysis_authorized and call['inference_provider']!='ark':
                 raise ValueError('本通未选择方舟文字分析。')
-            if (sdk_authorized or fish_authorized or rtc_authorized or ark_analysis_authorized) and not (call['seat_confirmed_connection_at'] or call['phone_connected_at']):
+            if (article_authorized or fish_authorized or rtc_authorized or ark_analysis_authorized) and not (call['seat_confirmed_connection_at'] or call['phone_connected_at']):
                 raise ValueError('请先在手机核对并确认接通，再登记本通单通自动授权。')
             self._mark(db,call,True)
             changed = db.execute("UPDATE calls SET recording_consent=1,recording_consent_at=COALESCE(recording_consent_at,?) "
                                  "WHERE id=? AND outcome='active'", (_now(),call_id)).rowcount
             if not changed:
                 raise ValueError("只能为进行中的通话登记录音同意。")
-            if sdk_authorized:
-                db.execute('UPDATE calls SET sdk_consent_at=COALESCE(sdk_consent_at,?) WHERE id=?',(_now(),call_id))
+            if article_authorized:
+                db.execute('UPDATE calls SET article_consent_at=COALESCE(article_consent_at,?) WHERE id=?',(_now(),call_id))
             if fish_authorized and call['voice_provider']=='fish':
                 db.execute('UPDATE calls SET fish_consent_at=COALESCE(fish_consent_at,?) WHERE id=?',(_now(),call_id))
             if rtc_authorized:
@@ -544,14 +633,19 @@ class Store:
         path = Path(path).resolve(strict=True)
         if not path.is_file():
             raise ValueError("请选择已保存的录音文件。")
+        self._require_editable(call_id)
         with self._db(write=True) as db:
             if not db.execute("UPDATE calls SET recording=? WHERE id=? AND recording_consent=1 AND COALESCE(automated_record,1)=1",
                               (str(path), call_id)).rowcount:
                 raise ValueError("需要先登记本次通话录音同意。")
 
-    def revoke_recording_consent(self, call_id):
+    def revoke_recording_consent(self, call_id, *, include_ended=False, queue_unlink=False):
+        self._require_editable(call_id)
         with self._db(write=True) as db:
-            changed = db.execute("UPDATE calls SET recording_consent=0,sdk_consent_at=NULL,fish_consent_at=NULL,rtc_consent_at=NULL,ark_analysis_consent_at=NULL,automated_consent_quote=NULL,automated_consent_prompt=NULL,recording='',transcript='',analysis='{}',analysis_updated_at=NULL WHERE id=? AND outcome='active'", (call_id,)).rowcount
+            if queue_unlink:
+                db.execute("""INSERT OR IGNORE INTO pending_recording_deletions(call_id,path)
+                              SELECT id,recording FROM calls WHERE id=? AND recording<>''""",(call_id,))
+            changed = db.execute("UPDATE calls SET recording_consent=0,article_consent_at=NULL,fish_consent_at=NULL,rtc_consent_at=NULL,ark_analysis_consent_at=NULL,automated_consent_quote=NULL,automated_consent_prompt=NULL,recording='',transcript='',analysis='{}',analysis_updated_at=NULL WHERE id=? AND (outcome='active' OR ?)", (call_id,include_ended)).rowcount
             if not changed:
                 raise ValueError('请选择正在处理的通话。')
             db.execute('DELETE FROM call_facts WHERE call_id=?', (call_id,))
@@ -559,6 +653,7 @@ class Store:
     def save_transcript(self, call_id, text):
         if not isinstance(text, str):
             raise ValueError("转写内容应为文字。")
+        self._require_editable(call_id)
         with self._db(write=True) as db:
             call = db.execute("SELECT transcript FROM calls WHERE id=?", (call_id,)).fetchone()
             if call is None:
@@ -572,6 +667,7 @@ class Store:
             raise ValueError("分析结果应为结构化字段。")
         def dumps(value):
             return json.dumps(value, ensure_ascii=False, allow_nan=False)
+        self._require_editable(call_id)
         with self._db(write=True) as db:
             if not db.execute("UPDATE calls SET analysis=?,analysis_updated_at=? WHERE id=?",
                               (dumps(data),_now(),call_id)).rowcount:
@@ -580,14 +676,18 @@ class Store:
             db.executemany("INSERT INTO call_facts(call_id,field,value_json) VALUES(?,?,?)",
                            [(call_id,k,dumps(v)) for k,v in data.items()])
 
-    def delete_call_data(self, call_id):
+    def delete_call_data(self, call_id, *, queue_unlink=False):
         """Detach media and erase text and extracted fields, preserving the call audit."""
+        self._require_editable(call_id)
         with self._db(write=True) as db:
             row = db.execute("SELECT recording,outcome FROM calls WHERE id=?", (call_id,)).fetchone()
             if row is None:
                 raise ValueError("通话记录不存在。")
             if row["outcome"] == "active":
                 raise ValueError("请先结束通话，再清理录音和分析资料。")
+            if queue_unlink and row["recording"]:
+                db.execute("INSERT OR IGNORE INTO pending_recording_deletions(call_id,path) VALUES(?,?)",
+                           (call_id,row["recording"]))
             db.execute("UPDATE calls SET recording='',transcript='',analysis='{}',analysis_updated_at=NULL,automated_consent_quote=NULL,automated_consent_prompt=NULL WHERE id=?", (call_id,))
             db.execute("DELETE FROM call_facts WHERE call_id=?", (call_id,))
             return row["recording"] or None

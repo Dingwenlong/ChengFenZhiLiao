@@ -1,4 +1,5 @@
 import io
+from importlib.util import find_spec
 import json
 import os
 import shutil
@@ -14,7 +15,7 @@ from unittest.mock import patch
 
 import voices
 from electron_service import Service
-from sdk_sessions import seed_demo
+from test_article_fixtures import allow_sample_contacts, begin_task
 
 
 class VoiceTests(unittest.TestCase):
@@ -51,7 +52,7 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual({v['id'] for v in voices.public_roster() if v['local']},voices.local_voices())
 
     def test_a_profile_the_installed_model_cannot_speak_is_refused_locally(self):
-        with self.assertRaisesRegex(ValueError,'仅支持 Fish Audio'):
+        with patch('voices.local_engine',return_value='melo'), self.assertRaisesRegex(ValueError,'仅支持 Fish Audio'):
             voices.synthesize('你好。',16000,'linche','local')
         with self.assertRaisesRegex(ValueError,'语速无效'):
             voices.synthesize('你好。',16000,'qinghe','local',speed=9)
@@ -63,8 +64,8 @@ class VoiceTests(unittest.TestCase):
                 pcm=b'\x00\x20'*400
                 response=io.BytesIO(pcm);response.headers=Message();response.headers['Content-Type']='audio/pcm'
                 transport.return_value.open.return_value=response
-                out=voices.synthesize('经核实，标准售价是98元。',48000,v.id,'fish','test-only')
-                self.assertEqual(len(out),len(pcm)*2)
+                out=voices.synthesize('经核实，标准售价是98元。',24000,v.id,'fish','test-only')
+                self.assertEqual(out,pcm)
                 request=transport.return_value.open.call_args.args[0]
                 self.assertEqual(request.full_url,'https://api.fish.audio/v1/tts')
                 self.assertEqual(request.get_header('Authorization'),'Bearer test-only')
@@ -72,6 +73,13 @@ class VoiceTests(unittest.TestCase):
                 body=json.loads(request.data);ids.add(body['reference_id'])
                 self.assertEqual(body,dict(text='经核实，标准售价是98元。',reference_id=v.fish_id,format='pcm',sample_rate=24000))
         self.assertEqual(len(ids),5)
+
+    @unittest.skipUnless(find_spec('numpy'), '音频重采样需要 NumPy')
+    def test_fish_audio_resamples_pcm_to_device_rate(self):
+        pcm = b'\x00\x20' * 400
+        with patch('voices._fish',return_value=(pcm,24000)):
+            out = voices.synthesize('测试',48000,'qinghe','fish','test-only')
+        self.assertEqual(out,pcm*2)
 
     def test_fish_rejection_surfaces_without_substituting_a_voice(self):
         with patch('urllib.request.build_opener') as transport,patch('voices._local') as local:
@@ -85,15 +93,15 @@ class VoiceTests(unittest.TestCase):
             root=Path(folder);svc=Service(root)
             svc.op_settings(audio_transport='local')
             try:
-                seed_demo(svc);svc.call('select_voice',{'voice_id':'wenchuan'})
+                tasks=allow_sample_contacts(svc);svc.call('select_voice',{'voice_id':'wenchuan'})
                 svc.call('settings',dict(voice_provider='fish',fish_key='test-only'))
                 self.assertNotIn('test-only',json.dumps(svc.call('snapshot',{})))
-                cid=svc.call('start_call',{'queue_id':1})['call_id']
+                cid=begin_task(svc,tasks[0])
                 with self.assertRaisesRegex(ValueError,'固定'):svc.call('select_voice',{'voice_id':'linche'})
                 with self.assertRaisesRegex(ValueError,'固定'):svc.call('settings',{'voice_provider':'local'})
                 self.assertEqual(svc._current()['voice_reference'],voices.BY_ID['wenchuan'].fish_id)
                 with self.assertRaises(ValueError):svc.call('consent',{'fish_authorized':True})
-                svc.call('mark_connected',{});svc.call('consent',{})
+                svc.call('mark_connected',{});svc.call('consent',{'article_authorized':True})
                 with self.assertRaisesRegex(ValueError,'Fish Audio'):svc.call('bot_start',{})
                 svc.call('consent',{'fish_authorized':True});self.assertTrue(svc._current()['fish_consent_at'])
                 svc.call('revoke',{});self.assertIsNone(svc._current()['fish_consent_at'])

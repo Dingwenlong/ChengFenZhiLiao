@@ -33,6 +33,8 @@ async function runPeerCheck(dir){
     if(settled)return true;
     if(session!==id||msg.type==='error'){finish('Media session failed');return true;}
     if(msg.type==='ready'){
+      host.command({type:'input',sessionId:id,pcm:''});
+      host.command({type:'reply',sessionId:id,turn:'invalid',pcm:'AA=='});
       let pos=0;
       source=setInterval(()=>{host.command({type:'input',sessionId:id,pcm:tone(500,640,pos)});pos+=640;},40);
       host.command({type:'reply',sessionId:id,turn:'qa',pcm:tone(1000,32000)});
@@ -57,6 +59,32 @@ async function runPeerCheck(dir){
 module.exports={runPeerCheck};
 
 if(require.main===module){
+  const test=require('node:test');
+  test('RTC ignores empty, malformed and partial 16-bit PCM samples',async()=>{
+    const {pcmSamples}=await import('./renderer/rtc-room.mjs');
+    for(const pcm of ['',null,'AA==','@@@@'])assert.equal(pcmSamples(pcm),null);
+    assert.deepEqual([...pcmSamples('AQA=')],[1]);
+  });
+  test('leave waits for delayed join and SDK cleanup before closing audio and acknowledging',async()=>{
+    const {listenForRoom}=await import('./renderer/rtc-room.mjs');
+    const events=[];
+    let receive,finishJoin,finishLeave;
+    const port={listen:fn=>{receive=fn;},report:m=>events.push(m.type)};
+    listenForRoom(port,()=>({close:()=>events.push('audio closed')}),async(_ctx,_msg,closed)=>{
+      await new Promise(resolve=>{finishJoin=resolve;});
+      assert.ok(closed());
+      return {close:async()=>{
+        events.push('leaveRoom');
+        await new Promise(resolve=>{finishLeave=resolve;});
+      }};
+    });
+    const join=receive({type:'join'}),leave=receive({type:'leave'});
+    assert.deepEqual(events,[]);
+    finishJoin();await join;
+    assert.deepEqual(events,['leaveRoom']);
+    finishLeave();await leave;
+    assert.deepEqual(events,['leaveRoom','audio closed','left']);
+  });
   require('node:test')('two RTC peers transport distinct live audio in both directions without a cloud tenant',async()=>{
     const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cfzl-rtc-test-'));
     try{
@@ -73,10 +101,14 @@ if(require.main===module){
       fs.writeFileSync(path.join(dir,'package.json'),JSON.stringify({name:'rtc-test',version:'1.0.0',main:'main.cjs'}));
       fs.writeFileSync(path.join(dir,'main.cjs'),`require(${JSON.stringify(__filename)}).runPeerCheck(__dirname).catch(()=>require('electron').app.exit(1));`);
       const env={...process.env};delete env.ELECTRON_RUN_AS_NODE;
-      const child=spawn(require('electron'),[dir],{env,windowsHide:true,stdio:'ignore'});
+      const child=spawn(require('electron'),[dir],{env,windowsHide:true,stdio:['ignore','ignore','pipe']});
+      let diagnostics='';
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data',chunk=>{diagnostics=(diagnostics+chunk).slice(-2000);});
       const watchdog=setTimeout(()=>child.kill(),30000);
-      try{await new Promise((resolve,reject)=>{child.once('error',reject);child.once('exit',resolve);});}
+      try{await new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',resolve);});}
       finally{clearTimeout(watchdog);}
+      assert.ok(fs.existsSync(path.join(dir,'result.json')),`Electron exited before reporting audio (code ${child.exitCode}): ${diagnostics}`);
       const result=JSON.parse(fs.readFileSync(path.join(dir,'result.json'),'utf8'));
       assert.equal(result.error,undefined);assert.deepEqual(result.seen,{phone:true,agent:true});
     }finally{

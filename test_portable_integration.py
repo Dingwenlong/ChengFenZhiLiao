@@ -14,7 +14,7 @@ from electron_service import Service
 
 ENV_KEYS = {
     'VOLC_RTC_APP_KEY':'rtc_app_key', 'ARK_API_KEY':'ark_key', 'DASHSCOPE_API_KEY':'key',
-    'OPENAI_API_KEY':'openai_key', 'FISH_API_KEY':'fish_key',
+    'FISH_API_KEY':'fish_key',
 }
 
 
@@ -46,7 +46,7 @@ class PortableWorkbenchTests(unittest.TestCase):
                'outputs':[{'id':5,'name':'B input · Windows WASAPI'}]}
         with patch('portable_config.device_bindings',return_value=old):
             source.call('settings',{**secrets,'rtc_app_id':'a'*24,'rtc_budget':6000,
-                        'caller_name':'预约中心','asr_provider':'local','input_id':2,'output_id':5})
+                        'voice_provider':'fish','caller_name':'预约中心','asr_provider':'local','input_id':2,'output_id':5})
             source.call('select_voice',{'voice_id':'linche'})
         source.call('shutdown',{})
         destination = self.root/'另一台电脑'
@@ -64,7 +64,7 @@ class PortableWorkbenchTests(unittest.TestCase):
         settings=state['settings']
         self.assertEqual((settings['input_id'],settings['output_id']), (11,14))
         self.assertEqual((settings['rtc_app_id'],settings['rtc_budget'],settings['caller_name']),('a'*24,6000,'预约中心'))
-        self.assertEqual((settings['audio_transport'],settings['inference_provider'],state['voice_id']),('rtc','ark','linche'))
+        self.assertEqual((settings['audio_transport'],settings['voice_provider'],state['voice_id']),('rtc','fish','linche'))
         for k,value in secrets.items():
             self.assertEqual(moved.config[k],value)
             self.assertNotIn(value,json.dumps(state))
@@ -101,7 +101,7 @@ class PortableWorkbenchTests(unittest.TestCase):
         with patch.dict(os.environ,{'CALL_DESK_SDK_DEMO':'1','CALL_DESK_DATA':str(folder),'CALL_DESK_DEMO_MODEL':'fixture'}):
             svc=self.start('isolated-demo')
             state=svc.call('snapshot',{})
-            self.assertTrue(state['sdk_demo_enabled'])
+            self.assertTrue(state['article_demo_enabled'])
             self.assertFalse(state['settings']['has_ark_key'])
             self.assertEqual(state['settings']['portable_path'],'')
             svc.call('select_voice',{'voice_id':'wenchuan'})

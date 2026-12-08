@@ -9,6 +9,8 @@ log records that a simulation ran.
 """
 import base64
 import binascii
+from array import array
+import sys
 import threading
 import time
 import uuid
@@ -144,31 +146,36 @@ class SimCall:
         samples = self._decode(pcm, rate)
         with self._lock:
             self._require('connected')
+            self._interrupt()
+            self.phase = 'listening'
             if self._recognize is None:
                 raise ValueError('本机普通话识别模型不可用，请改用文字输入。')
             try:
                 text = (self._recognize(samples) or '').strip()
             except Exception as exc:
-                self.phase = 'listening'
                 raise ValueError(f'语音识别失败：{exc}') from None
             if not text:
-                self.phase = 'listening'
                 raise ValueError('未识别到语音，请靠近麦克风重试。')
             return self.utter(text, heard=text)
 
     def _decode(self, pcm, rate):
         if not isinstance(pcm, str) or not pcm:
             raise ValueError('没有收到录音数据。')
+        if not isinstance(rate, int) or not 8000 <= rate <= 48000:
+            raise ValueError('录音采样率无效。')
+        max_bytes = rate * 2 * MAX_SECONDS
+        if len(pcm) > 4 * ((max_bytes + 2) // 3):
+            raise ValueError(f'录音时长需在 0.1 到 {MAX_SECONDS} 秒之间。')
         try:
             raw = base64.b64decode(pcm, validate=True)
         except (binascii.Error, ValueError):
             raise ValueError('录音数据格式无效。') from None
-        if len(raw) < RATE // 10 or len(raw) > MAX_PCM or len(raw) % 2:
+        if len(raw) * 10 < rate * 2 or len(raw) > max_bytes or len(raw) % 2:
             raise ValueError(f'录音时长需在 0.1 到 {MAX_SECONDS} 秒之间。')
-        if not isinstance(rate, int) or not 8000 <= rate <= 48000:
-            raise ValueError('录音采样率无效。')
         if rate != RATE:
             raw = _resample(raw, rate, RATE)
+        if len(raw) > MAX_PCM:
+            raise ValueError(f'录音不能超过 {MAX_SECONDS} 秒。')
         return raw
 
     def _commit(self, plan, question, heard):
@@ -189,7 +196,12 @@ class SimCall:
         return self.snapshot()
 
     def _speak(self, plan, question, heard=''):
-        pcm = self._synthesize(plan['text'], PLAYBACK_RATE, self.voice_id, self.voice_provider, self.voice_key)
+        try:
+            pcm = self._synthesize(plan['text'], PLAYBACK_RATE, self.voice_id, self.voice_provider, self.voice_key)
+        except Exception:
+            self.dialogue.interrupted(plan)
+            self.phase = 'listening'
+            raise
         token = uuid.uuid4().hex
         self.clip = dict(token=token, plan=plan, duration=len(pcm) / (2 * PLAYBACK_RATE), started=None)
         self._clips.add(token)
@@ -248,9 +260,18 @@ class SimCall:
 
 def _resample(raw, source, target):
     """Linear resampling keeps a browser capture usable without extra dependencies."""
-    import numpy as np
-
-    samples = np.frombuffer(raw, dtype='<i2').astype(np.float32)
-    count = max(1, int(len(samples) * target / source))
-    positions = np.linspace(0, len(samples) - 1, count)
-    return np.interp(positions, np.arange(len(samples)), samples).astype('<i2').tobytes()
+    samples = array('h')
+    samples.frombytes(raw)
+    if sys.byteorder != 'little':
+        samples.byteswap()
+    count = len(samples) * target // source
+    last = len(samples) - 1
+    output = array('h')
+    for i in range(count):
+        left, remainder = divmod(i * last, count - 1)
+        start = samples[left]
+        end = samples[min(left + 1, last)]
+        output.append(int(start + (end - start) * remainder / (count - 1)))
+    if sys.byteorder != 'little':
+        output.byteswap()
+    return output.tobytes()

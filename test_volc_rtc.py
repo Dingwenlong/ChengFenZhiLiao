@@ -12,11 +12,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import numpy as np
 import volc_rtc
 from ai_service import ARK_CHAT, ARK_MODEL, FIELDS
 from electron_service import Service
-from sdk_sessions import seed_demo
+from test_article_fixtures import allow_sample_contacts, begin_task
 from store import Store
 
 
@@ -46,23 +45,42 @@ class VolcAudioTests(unittest.TestCase):
         self.assertEqual(raw[2+size:],b'\x20\x00'+hmac.new(key.encode(),payload,hashlib.sha256).digest())
         self.assertEqual(struct.unpack_from('<III',payload),(42,1700000000,1700000600))
         self.assertEqual(payload[12:29],b'\x08\x00testroom\x05\x00phone')
-        self.assertEqual(payload[29:31],b'\x05\x00')
-        self.assertEqual(list(struct.iter_unpack('<HI',payload[31:])),[(n,1700000600) for n in range(5)])
+        self.assertEqual(payload[29:31],b'\x02\x00')
+        self.assertEqual(list(struct.iter_unpack('<HI',payload[31:])),[(n,1700000600) for n in (1,4)])
+
+    def test_room_token_ttl_and_failed_audio_consumer(self):
+        events=[]
+        def transmit(msg):
+            events.append(msg)
+            if msg['type']=='join':media.accept({'type':'ready'})
+        def oversized(_):
+            raise RuntimeError('单次讲话超过 35 秒')
+        media=volc_rtc.RtcMedia(Store(self.root),'c'*24,'test',10000,transmit)
+        self.addCleanup(media.close)
+        media.open(oversized,lambda:True)
+        for token in events[0]['tokens'].values():
+            _,issued,expiry=struct.unpack_from('<III',base64.b64decode(token[27:]),2)
+            self.assertGreater(expiry,issued)
+            self.assertLessEqual(expiry-issued,1800)
+        frame={'type':'audio','to':'agent','pcm':base64.b64encode(bytes(1280)).decode()}
+        media.accept(frame)
+        media.accept(frame)
+        with self.assertRaisesRegex(RuntimeError,'35 秒'):media.check()
+        self.assertEqual([m['type'] for m in events],['join','stop'])
 
     def test_free_audio_defaults_and_distinct_consent_no_live_calls(self):
         with patch.dict(os.environ,{'CALL_DESK_SDK_DEMO':'0','ARK_API_KEY':'','VOLC_RTC_APP_ID':'','VOLC_RTC_APP_KEY':''}):
             svc=Service(self.root);self.addCleanup(svc.op_shutdown,True)
-            cfg=svc.op_snapshot()['settings'];self.assertEqual((cfg['audio_transport'],cfg['inference_provider'],cfg['rtc_budget']),('rtc','ark',10000))
+            cfg=svc.op_snapshot()['settings'];self.assertEqual((cfg['audio_transport'],cfg['rtc_budget']),('rtc',10000))
             svc.op_settings(rtc_app_id='a'*24,rtc_app_key='rtc-test-secret',ark_key='ark-test-secret',rtc_budget=6)
-            seed_demo(svc);cid=svc.op_start_call(1)['call_id'];svc.op_mark_connected()
-            with self.assertRaisesRegex(ValueError,'服务商'):svc.op_consent(sdk_authorized=True,sdk_provider='openai')
-            svc.op_consent(sdk_authorized=True,sdk_provider='ark')
-            with self.assertRaisesRegex(ValueError,'RTC'):svc.op_bot_start('sdk')
+            tasks=allow_sample_contacts(svc);cid=begin_task(svc,tasks[0]);svc.op_mark_connected()
+            svc.op_consent(article_authorized=True)
+            with self.assertRaisesRegex(ValueError,'RTC'):svc.op_bot_start()
             svc.op_consent(rtc_authorized=True);c=svc.db.get_call(cid)
             self.assertTrue(c['rtc_consent_at']);self.assertFalse(c['ark_analysis_consent_at'])
             with self.assertRaisesRegex(ValueError,'固定'):svc.op_settings(audio_transport='local')
             svc.op_revoke();c=svc.db.get_call(cid)
-            self.assertFalse(c['rtc_consent_at']);self.assertFalse(c['sdk_consent_at'])
+            self.assertFalse(c['rtc_consent_at']);self.assertFalse(c['article_consent_at'])
             svc.op_finish('connected')
             with self.assertRaises(ValueError):svc.op_process(cid,'facts')
             self.assertEqual(volc_rtc.usage(svc.db,'a'*24),0)
@@ -72,12 +90,12 @@ class VolcAudioTests(unittest.TestCase):
 
     def test_ark_archive_uses_same_pinned_model_and_separate_transcript_permission(self):
         svc=Service(self.root);self.addCleanup(svc.op_shutdown,True)
-        svc.op_settings(audio_transport='local',ark_key='test-only');seed_demo(svc)
-        cid=svc.op_start_call(1)['call_id'];svc.op_mark_connected()
-        svc.op_consent(sdk_authorized=True,sdk_provider='ark');svc.op_finish('connected')
+        svc.op_settings(audio_transport='local',ark_key='test-only');tasks=allow_sample_contacts(svc)
+        cid=begin_task(svc,tasks[0]);svc.op_mark_connected()
+        svc.op_consent(article_authorized=True);svc.op_finish('connected')
         svc.db.save_transcript(cid,'客户说请周五联系')
         with self.assertRaisesRegex(ValueError,'方舟处理转写'):svc.op_process(cid,'facts')
-        cid=svc.op_start_call(2)['call_id'];svc.op_mark_connected();svc.op_consent(ark_analysis_authorized=True)
+        cid=begin_task(svc,tasks[1]);svc.op_mark_connected();svc.op_consent(ark_analysis_authorized=True)
         svc.op_finish('connected');svc.db.save_transcript(cid,'客户说请周五联系')
         result={k:{'value':'周五','evidence':'周五'} for k in FIELDS}
         with patch('ai_service._complete',return_value=json.dumps(result)) as http:
@@ -87,6 +105,8 @@ class VolcAudioTests(unittest.TestCase):
         self.assertEqual(svc.db.get_call(cid)['analysis']['summary']['evidence'],'周五')
 
     def test_return_leg_checks_decoded_opus_and_rejects_missing_or_different_speech(self):
+        try:import numpy as np
+        except ImportError:self.skipTest('需要 NumPy 检查音频指纹')
         # Use speech-like harmonic bands with different syllable durations.
         rng=np.random.default_rng(12);parts=[]
         for n in range(16):
@@ -107,6 +127,8 @@ class VolcAudioTests(unittest.TestCase):
         self.assertFalse(volc_rtc.returned_in_full(ref,wrong))
 
     def test_room_lifecycle_requires_return_frames_and_releases_on_stop(self):
+        try:import numpy as np
+        except ImportError:self.skipTest('需要 NumPy 检查 RTC 音频回传')
         db=Store(self.root);events=[];first_return=threading.Event();stopped=threading.Event()
         def transmit(msg):
             events.append(msg['type'])

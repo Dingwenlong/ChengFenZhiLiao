@@ -1,12 +1,14 @@
 import io
+from importlib.util import find_spec
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-from article_book import ArticleBook, article_fields, extract_file, inspect_article, suggest_purpose
+from article_book import ArticleBook, _word_document, article_fields, extract_file, inspect_article, suggest_purpose
 from store import Store
 
 
@@ -112,6 +114,18 @@ class ArticleChecks(unittest.TestCase):
         self.assertEqual(suggest_purpose('新品价格如下'),'product')
         self.assertEqual(article_fields('{{地点}}、{{日期}}，再到{{地点}}。'),['地点','日期'])
 
+    def test_full_width_braces_and_ambiguous_numeric_ranges(self):
+        from article_dialogue import ArticleDialogue
+        body = '预约时间为｛｛预约时间｝｝。'
+        self.assertTrue(self.errors(body,'notice'))
+        with self.assertRaisesRegex(ValueError, '半角'):
+            article_fields(body)
+        with self.assertRaisesRegex(ValueError, '半角'):
+            ArticleDialogue({'body':body}, {'预约时间':'周五'})
+        self.assertFalse(self.errors('续航15-20分钟，工作温度0-40℃，提供24/7服务。'))
+        self.assertTrue(self.errors('活动日期：2/30。'))
+        self.assertTrue(self.errors('活动在2026-13-30举行。'))
+
 
 class ArticleImports(unittest.TestCase):
     def setUp(self):
@@ -128,6 +142,29 @@ class ArticleImports(unittest.TestCase):
         self.assertEqual(result['body'],'开场。\n价格见下表。\n| 档位 | 价格 |\n| --- | --- |\n| 标准 | 299元 |\n| 会员 | 199元 |\n结束。')
         self.assertFalse(result['warnings'])
 
+    def test_word_heading_styles_preserve_separate_products(self):
+        file = self.dir/'商品.docx'
+        blocks = ''.join(f'<w:p><w:pPr><w:pStyle w:val="Heading{level}"/></w:pPr>'
+                         f'<w:r><w:t>商品{level}</w:t></w:r></w:p>'
+                         f'<w:p><w:r><w:t>标准价{level}99元。</w:t></w:r></w:p>' for level in (1,6))
+        with zipfile.ZipFile(file,'w') as archive:
+            archive.writestr('word/document.xml', '<w:document xmlns:w="http://schemas.openxmlformats.org/'
+                             'wordprocessingml/2006/main"><w:body>'+blocks+'</w:body></w:document>')
+        result = extract_file(file)
+        self.assertEqual(result['body'], '# 商品1\n标准价199元。\n###### 商品6\n标准价699元。')
+        self.assertFalse(inspect_article(result['body'],'product'))
+
+    def test_word_xml_stream_limit_is_enforced_independently_of_metadata(self):
+        archive = MagicMock()
+        archive.getinfo.return_value.file_size = 1
+        stream = archive.open.return_value.__enter__.return_value
+        stream.read.return_value = b'x'*33
+        with patch('article_book.zipfile.ZipFile') as zipper, patch('article_book.MAX_WORD_XML',32):
+            zipper.return_value.__enter__.return_value = archive
+            with self.assertRaisesRegex(ValueError, '过大'):
+                _word_document(b'')
+        stream.read.assert_called_once_with(33)
+
     def test_plain_text_and_markup_are_data(self):
         for suffix,enc in [('.txt','gb18030'),('.md','utf-8-sig'),('.txt','utf-16')]:
             file = self.dir/('文章'+suffix)
@@ -135,6 +172,7 @@ class ArticleImports(unittest.TestCase):
             file.write_bytes(content.encode(enc))
             self.assertEqual(extract_file(file)['body'],content)
 
+    @unittest.skipUnless(find_spec('pdfplumber'), '需要 pdfplumber 解析 PDF')
     def test_pdf_preserves_table_and_text_order(self):
         file = self.dir/'handbook.pdf'
         streams = ['''BT /F1 14 Tf 25 470 Td (Intro) Tj ET
@@ -147,6 +185,7 @@ BT /F1 14 Tf 25 350 Td (Conclusion) Tj ET''']
         result = extract_file(file)
         self.assertEqual(result['body'],'Intro\n| Tier | Price |\n| --- | --- |\n| Member | 99 USD |\nConclusion')
 
+    @unittest.skipUnless(find_spec('pdfplumber'), '需要 pdfplumber 解析 PDF')
     def test_pdf_unruled_price_table_is_marked_for_correction(self):
         file = self.dir/'unruled.pdf'
         pdf_file(file,['''BT /F1 12 Tf 25 400 Td (Standard) Tj ET BT /F1 12 Tf 190 400 Td (199) Tj ET
@@ -155,6 +194,7 @@ BT /F1 14 Tf 25 350 Td (Conclusion) Tj ET''']
         self.assertTrue(result['warnings'])
         self.assertTrue(any(r['severity']=='error' for r in inspect_article(result['body'],'product')))
 
+    @unittest.skipUnless(find_spec('pdfplumber'), '需要 pdfplumber 解析 PDF')
     def test_pdf_scanned_document_and_mixed_pages(self):
         file = self.dir/'scan.pdf'
         scan = 'q 320 0 0 420 0 0 cm BI /W 1 /H 1 /CS /RGB /BPC 8 /F /ASCIIHexDecode ID FFFFFF> EI Q'

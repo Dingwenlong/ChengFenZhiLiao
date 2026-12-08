@@ -9,11 +9,12 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
-from notices import TOKEN
 from store import _now
 
 
+TOKEN = re.compile(r'\{\{([^\W\d]\w{0,31})\}\}')
 MAX_FILE = 20 * 1024 * 1024
+MAX_WORD_XML = 8 * 1024 * 1024
 MAX_BODY = 60_000
 MISSING = '【待补原文：'
 _PURPOSES = ('product', 'notice')
@@ -27,7 +28,7 @@ _BLANK = re.compile(r'^(?:未定|待定|待补(?:充)?|待填写|待确认|另�
                     re.IGNORECASE)
 _PLACE_WORD = re.compile(r'[\w\u3400-\u9fff]{1,}(?:市|区|县|镇|村|路|街|巷|栋|座|号|层|楼|室|厅|园|馆|场|中心|门店|医院|公司|大厦|酒店|公园|校区|地铁站|服务站|会议室|店)|\{\{[^{}]+\}\}')
 _AMOUNT_LABEL = re.compile(r'(非会员价|普通价|标准价|零售价|会员价|优惠价|活动价|原价|售价|价格|费用|单价)\s*(?:为|是|为人民币)?\s*[:：]?\s*([¥￥$]?)\s*(\d+(?:\.\d+)?)\s*(美元|元|人民币)?')
-_DATE = r'(?:(?P<year>\d{4})[年/-])?(?P<month>\d{1,2})[月/-](?P<day>\d{1,2})(?:日|号)?'
+_DATE = r'(?:(?P<year>\d{4})[年/-])?(?P<month>\d{1,2})(?P<sep>[月/-])(?P<day>\d{1,2})(?P<unit>日|号)?'
 _DATE_RE = re.compile(r'(?<!\d)' + _DATE + r'(?!\d)')
 _DATE_LABEL = re.compile(r'((?:活动|报名|预约|会议|办理|通知|优惠|服务|到店|签到|报到)(?:开始|结束|截止)?(?:时间|日期)|(?:生效|截止|开始|结束)(?:日期|时间)?)\s*(?:为|是)?\s*[:：]?\s*$')
 _FIELD_LABEL = re.compile(r'^(?:活动|预约|营业|报名|联系)?(?:时间|日期|请|须知|说明|价格|费用|电话|事项|流程|方式|注意|条件|产品|详情|截至|通知)')
@@ -46,6 +47,8 @@ def _text(value, field, limit):
 
 def article_fields(body):
     """List placeholder names in first-use order. Malformed tokens surface in preflight."""
+    if '｛' in body or '｝' in body:
+        raise ValueError('客户字段请使用半角花括号，例如 {{预约时间}}。')
     return list(dict.fromkeys(TOKEN.findall(body)))
 
 
@@ -127,7 +130,8 @@ def inspect_article(body, purpose):
     if not body:
         report(0, '未填写正文。', '上传文件或粘贴本次通话的原文。')
         return issues
-    lines = unicodedata.normalize('NFKC', body).split('\n')
+    original_lines = body.split('\n')
+    lines = [unicodedata.normalize('NFKC', line) for line in original_lines]
     facts = {}
     section, table = '', []
     periods = {}
@@ -152,8 +156,8 @@ def inspect_article(body, purpose):
             section = line.strip('# :：')
         if '【待补原文:' in line:
             report(at, line, '对照源文件粘贴此处完整文字或表格；若仅为装饰图，核对后移除标记。')
-        remainder = TOKEN.sub('', line)
-        if re.search(r'\{\{|\}\}|\{[^{}\n]{1,32}\}', remainder):
+        remainder = TOKEN.sub('', original_lines[i])
+        if re.search(r'[｛｝]|\{\{|\}\}|\{[^{}\n]{1,32}\}', remainder):
             report(at, '客户字段的占位符不完整或名称无效。', '使用 {{预约时间}} 这样的字段名，或改为已核实的正文。')
         if _MISSING_VALUE.search(line) and not any(TOKEN.match(s) or _DATE_RE.match(s) or _PRICE.match(s)
                 for s in _slice(lines,i+1,2)[:1]):
@@ -178,12 +182,17 @@ def inspect_article(body, purpose):
                 remember((section, label, subject, qualifiers, currency), Decimal(value), at)
             previous = None
             for m in _DATE_RE.finditer(clause):
+                label = _DATE_LABEL.search(clause[:m.start()])
+                # Bare number pairs also denote ranges, ratios and opening hours.
+                # A year, calendar unit or explicit date label disambiguates them.
+                if not (m['year'] or m['sep']=='月' or m['unit'] or label
+                        or previous and clause[previous[1]:m.start()].strip() in ('至','到','-','—','~','～')):
+                    continue
                 try:
                     parts = _date_parts(m)
                 except ValueError:
                     report(at, '原文包含不存在的日历日期。', '核对年月日后重新检查。')
                     continue
-                label = _DATE_LABEL.search(clause[:m.start()])
                 if label:
                     remember((section, label[1], clause[:label.start()].strip()), parts, at)
                     boundary = re.search(r'开始|生效|结束|截止',label[1])
@@ -234,9 +243,13 @@ def _word_document(data):
     from defusedxml import ElementTree as xml
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         info = archive.getinfo('word/document.xml')
-        if info.file_size > 8*1024*1024:
+        if info.file_size > MAX_WORD_XML:
             raise ValueError('Word 正文过大，请按事项拆成多篇。')
-        body = xml.fromstring(archive.read(info), forbid_dtd=True).find(_W+'body')
+        with archive.open(info) as stream:
+            document = stream.read(MAX_WORD_XML + 1)
+        if len(document) > MAX_WORD_XML:
+            raise ValueError('Word 正文过大，请按事项拆成多篇。')
+        body = xml.fromstring(document, forbid_dtd=True).find(_W+'body')
         if body is None:
             raise ValueError('Word 文件没有可读取的正文，请另存为 DOCX 或粘贴原文。')
 
@@ -254,7 +267,12 @@ def _word_document(data):
                 for child in el:
                     visit(child)
         visit(node)
-        return ('• ' if node.find('./'+_W+'pPr/'+_W+'numPr') is not None else '') + ''.join(parts).strip()
+        text = ''.join(parts).strip()
+        style = node.find('./'+_W+'pPr/'+_W+'pStyle')
+        heading = re.fullmatch(r'Heading\s*([1-6])', style.get(_W+'val',''), re.I) if style is not None else None
+        if heading and text:
+            return '#' * int(heading[1]) + ' ' + text
+        return ('• ' if node.find('./'+_W+'pPr/'+_W+'numPr') is not None else '') + text
 
     blocks = []
     def block(el):
@@ -375,16 +393,6 @@ def extract_file(path):
     return dict(title=path.stem, body=body, purpose=suggest_purpose(body), source=path.name, warnings=warnings)
 
 
-_SCHEMA = (
-    '''CREATE TABLE IF NOT EXISTS articles (
-           id INTEGER PRIMARY KEY, current_version INTEGER NOT NULL,
-           enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), updated_at TEXT NOT NULL)''',
-    '''CREATE TABLE IF NOT EXISTS article_versions (
-           article_id INTEGER NOT NULL REFERENCES articles(id), version INTEGER NOT NULL,
-           title TEXT NOT NULL, body TEXT NOT NULL, purpose TEXT NOT NULL CHECK(purpose IN ('product','notice')),
-           source TEXT NOT NULL, fields TEXT NOT NULL, created_at TEXT NOT NULL,
-           PRIMARY KEY (article_id,version))''',
-)
 _SUMMARY = '''a.id, v.version, v.title, v.purpose, v.source, v.fields,
     (a.current_version=v.version AND a.enabled=1) AS enabled,
     CASE WHEN a.current_version=v.version THEN a.updated_at ELSE v.created_at END AS updated_at'''
@@ -407,9 +415,6 @@ def _positive(value):
 class ArticleBook:
     def __init__(self, store):
         self.store = store
-        with store._db(write=True) as db:
-            for statement in _SCHEMA:
-                db.execute(statement)
 
     def list(self):
         with self.store._db() as db:

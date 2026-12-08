@@ -186,3 +186,56 @@ class ArticleDialogueTests(unittest.TestCase):
         offline=ArticleDialogue(article(body),{})
         self.assertIn('12 小时',offline.reply('保温多久？')['text'])
         self.assertEqual(offline.reply('几点开门？')['kind'],'handoff')
+
+    def test_explicit_price_tier_preserved_for_nonmembers_and_synonym_boundaries(self):
+        for original, promotion, standard in [('原价','促销价','常规价'), ('划线价','限时价','日常价')]:
+            d = ArticleDialogue(article(f'{original}299元；{promotion}159元；{standard}199元；会员价129元。'), {})
+            for question, price in [('我不是会员，活动价多少钱？','159'), ('没有会员，优惠价多少钱？','159'),
+                                    ('无会员多少钱？','199'), (original+'呢','299'), (standard+'呢','199')]:
+                with self.subTest(question=question, promotion=promotion):
+                    result = d.reply(question)
+                    self.assertEqual(result['kind'], 'answer')
+                    self.assertEqual([v for v in ('129','159','199','299') if v in result['text']], [price])
+        self.assertIn('199元', ArticleDialogue(article('标准价199元。'), {}).reply('买随行杯多少钱？')['text'])
+
+    def test_all_deadlines_must_be_resolved_and_current(self):
+        today = date(2030,1,1)
+        self.assertTrue(_price_in_force('截止日期为2030年1月1日',today))
+        self.assertFalse(_price_in_force('截止日期为2029年12月31日',today))
+        self.assertFalse(_price_in_force('截至2030年12月31日，另一个优惠截止月底。',today))
+
+    def test_schedule_and_duration_must_each_have_evidence(self):
+        for body in ('公司成立于1998年。', '公司于2020年成立。'):
+            self.assertEqual(ArticleDialogue(article(body), {}).reply('保修多久？')['kind'], 'handoff')
+        for body in ('使用5号电池。','这里有3点优势。','从1号入口进场。','活动持续30分钟。'):
+            with self.subTest(body=body):
+                d = ArticleDialogue(article(body), {})
+                self.assertEqual(d.reply('几点开始？')['kind'], 'handoff')
+                self.assertEqual(d.reply('活动什么时候开始、持续多长时间？')['kind'], 'handoff')
+        d = ArticleDialogue(article('活动在9点开始。\n体验持续30分钟。'), {})
+        self.assertEqual(len(d.reply('几点开始、持续多久？')['citations']), 2)
+        for q in ('不是问价格，保修多久？', '免费用多久？'):
+            plan = ArticleDialogue(article('标准价199元。\n保修两年。'), {}).reply(q)
+            self.assertIn('两年',plan['text'])
+            self.assertNotIn('199',plan['text'])
+
+    def test_redaction_preserves_original_template_and_unrelated_numbers(self):
+        lookup = Mock(return_value={'kind':'handoff'})
+        d = ArticleDialogue(article('标准价199元，您的编号是{{编号}}。'), {'编号':'1'}, lookup=lookup)
+        d.reply('编号1能选199元这款吗？')
+        payload = lookup.call_args.args[0]
+        self.assertEqual(payload['paragraphs'][0]['text'], '标准价199元，您的编号是{{编号}}。')
+        self.assertEqual(payload['question'], '编号{{编号}}能选199元这款吗？')
+
+    def test_terminal_decisions_survive_later_turns_and_context_restore(self):
+        lookup = Mock(side_effect=AssertionError('停止后不再请求模型'))
+        for text,kind,withdraw in [('今天不方便','stop',False),('请不要再联系我','opt_out',False),('不要录音','stop',True)]:
+            d = ArticleDialogue(article('标准价199元。'), {}, lookup=lookup)
+            d.reply(text)
+            for plan in (d.reply('价格呢？'), d.initial()):
+                self.assertEqual((plan['kind'],plan['withdraw']), (kind,withdraw))
+            d.restore([text])
+            self.assertEqual(d.reply('材质是什么？')['kind'], kind)
+            d.restore([])
+            self.assertEqual(d.initial()['kind'], kind)
+        lookup.assert_not_called()

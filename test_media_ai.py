@@ -9,7 +9,7 @@ import unittest
 import wave
 from array import array
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import ai_service
 import media
@@ -17,17 +17,19 @@ import media
 
 class AudioTests(unittest.TestCase):
     def test_gui_workspace_override_and_environment_fallback(self):
-        with patch.dict(os.environ, {"DASHSCOPE_WORKSPACE_ID": "w-env-test"}):
-            with patch.object(ai_service, "_segments", return_value=[("客户", b"audio")]), patch.object(
-                    ai_service, "_complete", return_value="收到") as send:
-                ai_service.transcribe(Path("fake.wav"), key="test", workspace_id="w-gui-test")
-                self.assertEqual(send.call_args.args[1][1],
-                                 "https://w-gui-test.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions")
-            with patch.object(ai_service, "_complete", return_value=json.dumps(dict.fromkeys(ai_service.FIELDS))) as send:
-                ai_service.analyze("记录", "test", " ")
-                self.assertIn("//w-env-test.cn-beijing.", send.call_args.args[1][1])
-            with self.assertRaises(ValueError):
-                ai_service.analyze("记录", "test", "fake.host/inject")
+        with patch.dict(os.environ, {"DASHSCOPE_WORKSPACE_ID": "w-env-test"}), patch.object(
+                ai_service, "_segments", return_value=[("客户", b"audio")]), patch.object(
+                ai_service, "_complete", return_value="收到") as send:
+            for workspace, effective in (("w-gui-test", "w-gui-test"), (" ", "w-env-test")):
+                with self.subTest(workspace=workspace):
+                    ai_service.transcribe(Path("fake.wav"), key="test", workspace_id=workspace)
+                    payload, settings = send.call_args.args
+                    self.assertEqual(payload["model"], "qwen3-asr-flash")
+                    self.assertEqual(settings, ("test", f"https://{effective}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions"))
+            send.reset_mock()
+            with self.assertRaisesRegex(ValueError, "WORKSPACE_ID"):
+                ai_service.transcribe(Path("fake.wav"), key="test", workspace_id="fake.host/inject")
+            send.assert_not_called()
         with patch.dict(os.environ, {"DASHSCOPE_WORKSPACE_ID": ""}):
             self.assertEqual(ai_service._settings("test")[1],
                              "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions")
@@ -38,6 +40,45 @@ class AudioTests(unittest.TestCase):
                   '[dshow @ 00001]   Alternative name "@device_cm..."\n'
                   '[dshow @ 00001] "CABLE-B Output (坐席)" (audio)\n')
         self.assertEqual(media.parse_devices(stderr.encode()), ["CABLE-A Output (来话)", "CABLE-B Output (坐席)"])
+
+    def test_device_name_decoding_and_validation(self):
+        line='[dshow @ 1] "来话" (audio)'
+        with patch('media.locale.getencoding',return_value='gbk',create=True):
+            for encoding in ('utf-8','gbk'):
+                self.assertEqual(media.parse_devices(line.encode(encoding)),['来话'])
+        for caller,agent in [('来话:其他',''),('来话','坐席:其他')]:
+            with self.assertRaisesRegex(ValueError,'冒号'):
+                media.Recorder(Path('sample.wav'),caller,agent)
+
+    def test_recorder_cleanup_reaps_started_child_and_closes_pipes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rec=media.Recorder(Path(tmp)/'call.wav','来话')
+            process=Mock()
+            process.wait.side_effect=[OSError('wait failed'),0]
+            process.poll.return_value=None
+            with patch('media._ffmpeg',return_value='ffmpeg'),patch('media.subprocess.Popen',return_value=process):
+                with self.assertRaises(OSError):rec.start()
+            process.kill.assert_called_once()
+            process.stdin.close.assert_called_once()
+            self.assertEqual(list(Path(tmp).iterdir()),[])
+
+    def test_failed_publish_keeps_valid_staged_recording(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rec=media.Recorder(Path(tmp)/'call.wav','来话')
+            staged=rec._temp=Path(tmp)/'.recording-fixture.wav'
+            with wave.open(str(staged),'wb') as out:
+                out.setparams((1,2,16000,0,'NONE',''))
+                out.writeframes(bytes(3200))
+            original=staged.read_bytes()
+            process=rec.process=Mock(returncode=0)
+            process.poll.return_value=0
+            publish='media.os.rename' if os.name=='nt' else 'media.os.link'
+            with patch(publish,side_effect=PermissionError):
+                with self.assertRaisesRegex(media.RecordingPublishError,staged.name) as error:rec.stop()
+                self.assertEqual(error.exception.path,staged)
+            self.assertEqual(staged.read_bytes(),original)
+            self.assertFalse(rec.path.exists())
+            process.stdin.close.assert_called_once()
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required")
     def test_stereo_recording_path_publishes_distinct_remote_and_agent_channels(self):

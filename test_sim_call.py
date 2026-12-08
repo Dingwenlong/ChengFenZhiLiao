@@ -5,7 +5,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 from electron_service import Service
-from sim_call import SimCall, RATE, PLAYBACK_RATE
+from sim_call import SimCall, RATE, PLAYBACK_RATE, MAX_SECONDS
 
 
 def article(body='随行杯轻巧便携。\n标准价 199 元。\n会员价 159 元，仅限已注册会员。', purpose='product'):
@@ -187,11 +187,50 @@ class SimCallTests(unittest.TestCase):
         self.assertEqual(sim.state, 'ended')
         self.assertEqual(sim.ended_reason, 'error')
 
+    def test_failed_synthesis_releases_opening_and_reply_for_next_turn(self):
+        for opening in (True, False):
+            with self.subTest(opening=opening):
+                sim = self.call()
+                if not opening:
+                    sim.answer()
+                with patch.object(sim, '_synthesize', side_effect=RuntimeError('合成失败')):
+                    with self.assertRaisesRegex(RuntimeError, '合成失败'):
+                        sim.answer() if opening else sim.utter('这个多少钱？')
+                self.assertIsNone(sim.snapshot()['clip'])
+                self.assertEqual(sim.phase, 'listening')
+                self.assertEqual(sim.utter('我问会员价。')['phase'], 'speaking')
+
+    def test_failed_or_empty_recognition_cancels_current_playback(self):
+        for result in ('', RuntimeError('识别失败')):
+            with self.subTest(result=result):
+                sim = self.call()
+                token = sim.answer()['clip']['token']
+                with patch.object(sim, '_recognize', side_effect=[result]):
+                    with self.assertRaises(ValueError):
+                        sim.utter_audio(base64.b64encode(bytes(RATE // 5)).decode())
+                self.assertFalse(sim.playback(token, 'finish'))
+                self.assertIsNone(sim.snapshot()['clip'])
+                self.assertEqual(sim.utter('这个多少钱？')['phase'], 'speaking')
+
+    def test_audio_duration_uses_input_rate_at_both_boundaries(self):
+        sim = self.call()
+        for rate in (8000, 16000, 44100, 48000):
+            with self.subTest(rate=rate):
+                def decode(samples):
+                    return sim._decode(base64.b64encode(bytes(2 * samples)).decode(), rate)
+                with self.assertRaises(ValueError):
+                    decode(rate // 10 - 1)
+                self.assertEqual(len(decode(rate // 10)), RATE // 10 * 2)
+                self.assertEqual(len(decode(rate * MAX_SECONDS)), RATE * MAX_SECONDS * 2)
+                with self.assertRaises(ValueError):
+                    decode(rate * MAX_SECONDS + 1)
+
 
 class SimCallServiceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        self.enterContext(patch('voices.synthesize',side_effect=fake_synth))
         self.s = Service(Path(tmp.name))
         self.addCleanup(lambda: self.s.op_shutdown(force=True) if not self.s.closed else None)
         created = self.s.call('article_publish', {
@@ -231,14 +270,11 @@ class SimCallServiceTests(unittest.TestCase):
             self.s.call('sim_incoming', {'article_id': other['id'], 'customer_name': '称' * 41})
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class SimCallVoiceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        self.enterContext(patch('voices.synthesize',side_effect=fake_synth))
         self.s = Service(Path(tmp.name))
         self.addCleanup(lambda: self.s.op_shutdown(force=True) if not self.s.closed else None)
         created = self.s.call('article_publish', {
@@ -255,3 +291,7 @@ class SimCallVoiceTests(unittest.TestCase):
             self.assertEqual(turn['turns'][-1]['heard'], '这个多少钱？')
             self.assertEqual(turn['turns'][-1]['question'], '这个多少钱？')
             load.assert_called_once()
+
+
+if __name__ == '__main__':
+    unittest.main()

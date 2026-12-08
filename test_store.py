@@ -3,9 +3,12 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
 
 from store import Store, normalize_phone
+from datetime import date, timedelta
+from article_book import ArticleBook
+from article_runs import ArticleRuns
+from test_article_fixtures import article_tasks
 
 
 class CallStoreTests(unittest.TestCase):
@@ -14,13 +17,42 @@ class CallStoreTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         self.store = Store(self.root / "workspace")
+        self.book = ArticleBook(self.store)
+        self.runs = ArticleRuns(self.store,self.book)
+        self.article = self.book.publish('服务说明', '本服务提供到店预约。', 'product')
+
+    def tasks(self, ids):
+        return article_tasks(self.store,ids,book=self.book,runs=self.runs,article=self.article)
+
+    def begin(self, task, store=None):
+        qid, contact, phone, purpose, revision = task
+        return (store or self.store).start_call(qid, revision=revision, expected_target=(contact,phone,purpose))
 
     def add_numbers(self, count):
         path = self.root / "contacts.csv"
         path.write_text("姓名,手机号\n" + "".join(f"客户{i},138{i:08}\n" for i in range(count)), encoding="utf-8-sig")
         self.store.import_file(path)
         for c in self.store.contacts():
-            self.store.set_permission(c["id"], "allowed", "客户于测试预约表中明确选择产品营销回电")
+            self.store.set_permission(c["id"], "allowed", "测试客户同意服务回电")
+
+    def test_connection_settings_and_lookup_indexes_survive_reopen(self):
+        for store in (self.store, Store(self.store.root)):
+            with store._db() as db:
+                for key, expected in [('journal_mode','wal'),('foreign_keys',1),('synchronous',1),('busy_timeout',8000)]:
+                    self.assertEqual(db.execute('PRAGMA '+key).fetchone()[0],expected)
+                for table, columns in [('running_log',('call_id',)),('daily_queue',('contact_id','purpose','article_id','day')),
+                                       ('calls',('contact_id','purpose')),('permissions_history',('contact_id',))]:
+                    indexes=[tuple(col['name'] for col in db.execute('PRAGMA index_info('+idx['name']+')'))
+                             for idx in db.execute('PRAGMA index_list('+table+')')]
+                    self.assertIn(columns,indexes)
+
+    def test_uncommitted_changes_are_invisible_to_crm_readers(self):
+        self.add_numbers(1)
+        contact, = self.store.contacts()
+        with self.store._db(write=True) as db:
+            db.execute("UPDATE contacts SET name='新姓名' WHERE id=?",(contact['id'],))
+            self.assertEqual(self.store.contacts()[0]['name'],contact['name'])
+        self.assertEqual(self.store.contacts()[0]['name'],'新姓名')
 
     def test_import_is_not_consent_and_reimport_respects_dnc(self):
         path = self.root / "input.csv"
@@ -29,77 +61,74 @@ class CallStoreTests(unittest.TestCase):
         self.assertEqual(self.store.import_file(path), {"added":1,"duplicate":1,"invalid":1})
         c, = self.store.contacts()
         self.assertEqual((c["name"], c["permission"]), ("王","pending"))
-        self.assertEqual(self.store.make_queue(), 0)
+        self.assertIsNone(self.runs.check(self.article['id'], [dict(contact_id=c['id'],params={})])['token'])
         with self.assertRaises(ValueError):
             self.store.set_permission(c["id"], "allowed", "  ")
         self.store.set_permission(c["id"], "allowed", "客户主动勾选产品介绍回电")
-        self.assertEqual(self.store.make_queue(), 1)
-        q, = self.store.queue()
+        task, = self.tasks([c['id']])
         self.store.set_permission(c["id"], "blocked", "客户撤回")
         self.store.import_file(path)
         self.assertEqual(self.store.contacts()[0]["permission"], "blocked")
         self.assertEqual(self.store.queue(), [])
         with self.assertRaises(ValueError):
-            self.store.start_call(q["id"])
+            self.begin(task)
         self.assertEqual(normalize_phone("0086 (138) 1234-5678"), "13812345678")
         self.assertIsNone(normalize_phone("0123"))
 
     def test_daily_limit_single_line_and_restart(self):
         self.add_numbers(302)
-        with patch("store._today", return_value="2026-11-18"):
-            self.assertEqual(self.store.make_queue(10000), 300)
-            self.assertEqual(self.store.make_queue(), 0)
-            first, second = self.store.queue()[:2]
-            cid = self.store.start_call(first["id"])
-            reopened = Store(self.store.root)
-            self.assertEqual(reopened.get_call(cid)["outcome"], "active")
-            with self.assertRaises(ValueError):
-                reopened.start_call(second["id"])
-            reopened.finish_call(cid, "no_answer")
-            with self.assertRaises(ValueError):
-                self.store.start_call(first["id"])
-            two = self.store.start_call(second["id"])
-            self.assertEqual(self.store.recover_interrupted(), 1)
-            self.assertEqual(self.store.get_call(two)["outcome"], "interrupted")
-        with patch("store._today", return_value="2026-11-19"):
-            self.assertEqual(self.store.make_queue(),300)
-            self.assertFalse(any(r["contact_id"] in (first["contact_id"],second["contact_id"]) for r in self.store.queue()))
+        selected = range(1,301)
+        first, second, *others = self.tasks(selected)
+        self.assertEqual(len(others), 298)
+        extra = self.runs.check(self.article['id'], [dict(contact_id=301,params={})])
+        self.assertIsNone(extra['token'])
+        self.assertTrue(any('300' in issue['message'] for issue in extra['issues']))
+        cid = self.begin(first)
+        reopened = Store(self.store.root)
+        self.assertEqual(reopened.get_call(cid)["outcome"], "active")
+        with self.assertRaises(ValueError):
+            self.begin(second,reopened)
+        reopened.finish_call(cid, "no_answer")
+        with self.assertRaises(ValueError):
+            self.begin(first)
+        two = self.begin(second)
+        self.assertEqual(self.store.recover_interrupted(), 1)
+        self.assertEqual(self.store.get_call(two)["outcome"], "interrupted")
 
     def test_contact_date_search_preserves_roster_history_and_never_enqueues(self):
         self.add_numbers(4)
-        contacts = self.store.contacts()
-        self.store.set_permission(contacts[3]["id"], "pending")
-        previous, today = "2026-11-29", "2026-11-30"
-        with patch("store._today", return_value=previous):
-            self.assertEqual(self.store.make_queue(2), 2)
-            first_queue_id = self.store.queue()[0]["id"]
-            self.store.finish_call(self.store.start_call(first_queue_id), "no_answer")
-        with patch("store._today", return_value=today):
-            self.assertEqual(self.store.search_contacts(day=today), [])
-            self.assertEqual(self.store.queue(), [])
-            self.assertEqual(self.store.make_queue(), 2)
-            roster = self.store.search_contacts(day=today)
-            self.assertEqual([r["queue_id"] for r in roster], [r["id"] for r in self.store.queue()])
-            self.assertTrue(all(r["scheduled_day"] == today and r["queue_status"] == "queued" for r in roster))
-            history = self.store.search_contacts(day=previous)
-            self.assertEqual([r["queue_status"] for r in history], ["done", "queued"])
-            self.assertEqual(history[0]["queue_id"], first_queue_id)
-            self.assertEqual(history[1]["id"], roster[0]["id"])
-            self.assertNotEqual(history[1]["queue_id"], roster[0]["queue_id"])
-            self.assertEqual(self.store.search_contacts("客户1", today, "allowed", "queued"), [roster[0]])
-            self.assertEqual(self.store.search_contacts("客户1", previous, "blocked"), [])
-            with self.assertRaises(ValueError):
-                self.store.start_call(history[1]["queue_id"])
-            all_rows = self.store.search_contacts()
-            self.assertEqual([r["id"] for r in all_rows], [r["id"] for r in contacts])
-            self.assertEqual([r["scheduled_day"] for r in all_rows], [previous,today,today,None])
-            with self.assertRaises(ValueError):
-                self.store.search_contacts(day="2026-02-31")
+        self.store.set_permission(4, 'pending')
+        today = date.today().isoformat()
+        past = (date.today()-timedelta(days=1)).isoformat()
+        first, second = self.tasks([1,2])
+        self.store.finish_call(self.begin(first), 'no_answer')
+        with self.store._db(write=True) as db:
+            db.execute('UPDATE daily_queue SET day=?', (past,))
+        self.assertEqual(self.store.search_contacts(day=today), [])
+        self.assertEqual(self.store.queue(), [])
+        next_tasks = self.tasks([2,3])
+        roster = self.store.search_contacts(day=today)
+        self.assertEqual([r["queue_id"] for r in roster], [task[0] for task in next_tasks])
+        self.assertTrue(all(r["scheduled_day"] == today and r["queue_status"] == "queued" for r in roster))
+        history = self.store.search_contacts(day=past)
+        self.assertEqual([r["queue_status"] for r in history], ["done", "queued"])
+        self.assertEqual(history[0]["queue_id"], first[0])
+        self.assertEqual(history[1]["id"], roster[0]["id"])
+        self.assertNotEqual(history[1]["queue_id"], roster[0]["queue_id"])
+        self.assertEqual(self.store.search_contacts("客户1", today, "allowed", "queued"), [roster[0]])
+        self.assertEqual(self.store.search_contacts("客户1", past, "blocked"), [])
+        with self.assertRaises(ValueError):
+            self.begin(second)
+        all_rows = self.store.search_contacts()
+        self.assertEqual({r["id"] for r in all_rows}, {1,2,3,4})
+        self.assertIsNone(next(r for r in all_rows if r['id']==4)['scheduled_day'])
+        with self.assertRaises(ValueError):
+            self.store.search_contacts(day="2026-02-31")
 
     def test_data_consistency_and_deletion(self):
         self.add_numbers(1)
-        self.store.make_queue()
-        call_id = self.store.start_call(self.store.queue()[0]["id"])
+        task, = self.tasks([1])
+        call_id = self.begin(task)
         recording = self.root / "synthetic.wav"
         recording.write_bytes(b"RIFF")
         with self.assertRaises(ValueError):

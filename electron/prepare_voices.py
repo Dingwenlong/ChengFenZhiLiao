@@ -15,12 +15,15 @@ FILES = ('model.onnx','tokens.txt','lexicon.txt','phone.fst','date.fst','number.
 ASR_MODEL = 'sherpa-onnx-streaming-zipformer-small-ctc-zh-int8-2025-04-01'
 ASR_URL = f'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{ASR_MODEL}.tar.bz2'
 ASR_SHA256 = 'b3b309f7ce4a737195fcc6963ea19b0653a7d3401580af5ae0d3e284cbb71f0b'
+ASR_FILES = ('model.int8.onnx','tokens.txt')
+LICENSES = ('LICENSE.txt','NOTICE.txt','THIRD-PARTY.txt')
 
 
 def extract(work, archive, url, digest, prefix, names, output):
     if archive is None:
         archive = work / (output.name+'.tar.bz2')
-        urllib.request.urlretrieve(url,archive)
+        with urllib.request.urlopen(url, timeout=60) as response, archive.open('wb') as out:
+            shutil.copyfileobj(response, out)
     with Path(archive).open('rb') as f:
         if hashlib.file_digest(f,'sha256').hexdigest()!=digest:
             raise ValueError('语音模型下载不完整或摘要与发行版不符。')
@@ -34,15 +37,54 @@ def extract(work, archive, url, digest, prefix, names, output):
                 shutil.copyfileobj(src,out)
 
 
+def _check_destination(destination):
+    if destination.is_symlink() or destination.is_junction():
+        raise ValueError('请选择本地语音模型目录。')
+    if destination.exists():
+        if not destination.is_dir():
+            raise ValueError('请指定专用模型目录。')
+        if destination.name != '.voice-model':
+            # A custom --output may point at an existing user directory. Check
+            # expected entry types too, including files inside the ASR directory.
+            for part in destination.iterdir():
+                if part.name == 'asr' and part.is_dir() and not (part.is_symlink() or part.is_junction()):
+                    if all(p.name in ASR_FILES and p.is_file() for p in part.iterdir()):
+                        continue
+                if part.name in (*FILES, *LICENSES, 'speakers.txt') and part.is_file():
+                    continue
+                raise ValueError('输出目录含有其他文件，请指定专用模型目录。')
+
+
 def prepare(destination, source=None, asr_source=None):
-    with tempfile.TemporaryDirectory() as temp:
-        work=Path(temp)
+    destination = Path(destination).absolute()
+    _check_destination(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(dir=destination.parent))
+    previous = work / 'previous'
+    installed = False
+    try:
         staged=work/'voices'
         extract(work,source,URL,SHA256,MODEL,FILES,staged)
-        extract(work,asr_source,ASR_URL,ASR_SHA256,'./'+ASR_MODEL,('model.int8.onnx','tokens.txt'),staged/'asr')
-        for name in ('LICENSE.txt','NOTICE.txt','THIRD-PARTY.txt'):
+        extract(work,asr_source,ASR_URL,ASR_SHA256,'./'+ASR_MODEL,ASR_FILES,staged/'asr')
+        for name in LICENSES:
             shutil.copyfile(Path(__file__).parent/'voice-licenses'/name,staged/name)
-        shutil.copytree(staged,destination,dirs_exist_ok=True)
+        # Replace a dedicated model directory only after both archives and licences are ready.
+        _check_destination(destination)
+        if destination.exists():
+            destination.rename(previous)
+        try:
+            staged.rename(destination)
+            installed = True
+        except OSError:
+            if previous.exists():
+                try:
+                    previous.rename(destination)
+                except OSError as exc:
+                    raise OSError(f'无法还原模型目录，原文件已保存在 {previous}') from exc
+            raise
+    finally:
+        if installed or not previous.exists():
+            shutil.rmtree(work)
 
 
 if __name__=='__main__':

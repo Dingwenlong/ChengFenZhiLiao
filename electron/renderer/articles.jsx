@@ -95,7 +95,7 @@ function ArticleTrial({article, online}) {
   </section>;
 }
 
-export default function Articles({s,dialog,refresh,notify,openLegacy}) {
+export default function Articles({s,dialog,refresh,notify}) {
   const [keyword,setKeyword]=useState(''), [selected,setSelected]=useState(null), [draft,edit]=useState(null);
   const [article,setArticle]=useState(null), [busy,setBusy]=useState(false), [error,setError]=useState('');
   const [tab,setTab]=useState('body'), [retry,setRetry]=useState(0);
@@ -132,13 +132,13 @@ export default function Articles({s,dialog,refresh,notify,openLegacy}) {
         <div className="under-tabs article-tabs">{[['body','文章原文'],['try','试问']].map(([key,label])=>
           <button key={key} aria-pressed={tab===key} className={tab===key?'on':''} onClick={()=>setTab(key)}>{label}</button>)}</div>
         {tab==='body'?<div className="article-prose">{article.body}</div>
-          :article.enabled?<ArticleTrial key={article.id+':'+article.version} article={article} online={s.settings.has_ark_key && !s.sdk_demo_enabled}/>
+          :article.enabled?<ArticleTrial key={article.id+':'+article.version} article={article} online={s.settings.has_ark_key && !s.article_demo_enabled}/>
             :<p>此版本已停用。</p>}
       </article>:<p role="status">正在读取文章…</p>}
   </section>;
   return <section className="article-page">
     <div className="article-bar"><SearchBox v={keyword} set={setKeyword} placeholder="搜索文章标题"/>
-      <div><Btn kind="quiet" onClick={openLegacy}>旧版资料</Btn>
+      <div>
         <Btn icon={ClipboardPaste} onClick={()=>{setError('');edit(newDraft);}}>粘贴正文</Btn>
         <Btn kind="primary" icon={FileUp} onClick={upload} disabled={busy}>{busy?'正在读取…':'上传文章'}</Btn></div></div>
     {error && <p role="alert" className="article-warning">{error}</p>}

@@ -1,7 +1,6 @@
 import React from 'react';
 import {Trash2, Volume2} from 'lucide-react';
 import {Badge, Btn, localTime, mask, names, outcome, request} from './shared';
-import {TurnRecords} from './sdk-dialogue';
 import {Citations} from './articles';
 
 const events={started:'开始播报',played:'播报完成',interrupted:'播报中断',ack:'客户答复',preview:'文字预演'};
@@ -19,8 +18,9 @@ export default function ArchiveDetail({detail, s, act, dialog}) {
   const {call:c, article, notice:receipt, notice_turns, sdk_turns, audit} = detail;
   const busy = s.processing?.includes(c.id);
   const active = c.outcome === 'active';
+  const editable = Boolean(article) && !c.historical;
   const facts = Object.keys(c.analysis || {}).length > 0;
-  const canClear = c.recording || c.transcript || facts || sdk_turns?.length || audit?.length || receipt?.body || article?.body || article?.turns?.length;
+  const canClear = detail.pending_media_delete || c.recording || c.transcript || facts || article?.body || article?.turns?.length;
 
   function process(kind) {
     const asr = kind === 'asr';
@@ -35,7 +35,7 @@ export default function ArchiveDetail({detail, s, act, dialog}) {
     dialog({title:'核对通知结果', fields:[
       {key:'action', label:'处理结果', type:'select', initial:'follow_up', options},
       {key:'quote', label:'核实的客户答复', type:'area', required:true,
-        initial:(article||receipt).confirmed_quote || (article||receipt).suggested_quote || '', when:v => v.action === 'confirm'}],
+        initial:article.confirmed_quote || article.suggested_quote || '', when:v => v.action === 'confirm'}],
       submit:v => request('review_notice', {call_id:c.id, action:v.action, quote:v.quote || ''})});
   }
   function confirmSale() {
@@ -55,13 +55,13 @@ export default function ArchiveDetail({detail, s, act, dialog}) {
         {c.converted === 1 && <Badge value="done" text="已成交"/>}</div>
     </div>
     <div className="flow-actions">
-      {c.purpose === 'product' && c.connected_at && c.ended_at && !c.converted && <Btn onClick={confirmSale}>核实成交</Btn>}
+      {editable && c.purpose === 'product' && c.connected_at && c.ended_at && !c.converted && <Btn onClick={confirmSale}>核实成交</Btn>}
       <Btn icon={Volume2} disabled={!c.recording} onClick={() => act(() => window.desk.playRecording(c.id))}>播放录音</Btn>
-      <Btn disabled={!c.recording || busy || active} onClick={() => process('asr')}>{busy ? '正在处理…' : '转写录音'}</Btn>
+      {editable&&<><Btn disabled={!c.recording || busy || active} onClick={() => process('asr')}>{busy ? '正在处理…' : '转写录音'}</Btn>
       <Btn disabled={!c.transcript || busy || active} onClick={() => process('facts')}>提取要点</Btn>
-      <Btn icon={Trash2} kind="quiet" disabled={busy || active || !canClear} onClick={clear}>清除内容</Btn>
+      <Btn icon={Trash2} kind="quiet" disabled={busy || active || !canClear} onClick={clear}>清除内容</Btn></>}
     </div>
-    {c.voice_id && <p className="muted">数字人　{s.voices.find(v => v.id === c.voice_id)?.name} · {c.voice_provider === 'fish' ? 'Fish Audio' : '本机音色'}　·　{c.audio_transport === 'rtc' ? '火山 RTC' : '本机直连'}{c.inference_provider === 'ark' && '　·　方舟 DeepSeek-V4.1-Flash'}</p>}
+    {c.voice_id && <p className="muted">数字人　{s.voices?.find(v => v.id === c.voice_id)?.name || c.voice_id} · {c.voice_provider === 'fish' ? 'Fish Audio' : '本机音色'}　·　{c.audio_transport === 'rtc' ? '火山 RTC' : '本机直连'}{c.inference_provider === 'ark' && '　·　方舟 DeepSeek-V4.1-Flash'}</p>}
     {article && <section className="data-section article-history">
       <h3>{article.title} · v{article.version}</h3>
       <p className="source">{article.purpose==='notice'?'消息通知':'产品介绍'}{article.source && '　·　'+article.source}</p>
@@ -71,7 +71,7 @@ export default function ArchiveDetail({detail, s, act, dialog}) {
         <p>{article.confirmed_at?'已确认收悉':article.follow_up?'需跟进':article.suggested_quote?'待坐席核实收悉':'尚未确认收悉'}</p>
         {article.suggested_quote&&<p>客户答复　{article.suggested_quote}</p>}
         {article.confirmed_at&&<p>坐席确认　{localTime(article.confirmed_at)}　{article.confirmed_quote}</p>}
-        {!active&&article.body&&<Btn onClick={review}>核对通知结果</Btn>}
+        {editable&&!active&&article.body&&<Btn onClick={review}>核对通知结果</Btn>}
       </div>}
     </section>}
     {receipt && !article && <section className="data-section">
@@ -80,7 +80,6 @@ export default function ArchiveDetail({detail, s, act, dialog}) {
       <p>播报：{receipt.played_at ? '已播完' : receipt.auditioned_at ? '本机试听已播完' : '未播完'}　结果：{receipt.result}</p>
       <p className="quote">{receipt.body || '正文记录已清除'}</p>
       {receipt.suggested_quote && <p>识别到的答复　{receipt.suggested_quote}</p>}
-      {!active && receipt.body && <Btn onClick={review}>核对通知结果</Btn>}
       {receipt.confirmed_at && <p>坐席确认　{localTime(receipt.confirmed_at)}　{receipt.confirmed_quote}</p>}
       {notice_turns?.map(turn => <p key={turn.id}><small>{turn.mode === 'preview' ? '文字演示' : turn.mode === 'audition' ? '本机播放' : '播前核验'} · {turn.topic}</small>　{turn.reply}</p>)}
     </section>}
@@ -90,7 +89,10 @@ export default function ArchiveDetail({detail, s, act, dialog}) {
       </div>) : <p className="muted">尚未生成分析结果</p>}
     </section>
     <section className="data-section"><h3>通话转写</h3><p className="preserve">{c.transcript || '尚无转写'}</p></section>
-    {!!sdk_turns?.length && <section className="data-section"><h3>单通自动记录</h3><TurnRecords turns={sdk_turns}/></section>}
+    {!!sdk_turns?.length && <section className="data-section"><h3>单通自动记录</h3><div className="sdk-turns">{sdk_turns.map(turn=>
+      <article key={turn.id}>{turn.question&&<p>客户　{turn.question}</p>}<strong>{turn.reply}</strong>
+        <small>{[turn.product_id,turn.version&&'v'+turn.version,turn.topic,turn.source].filter(Boolean).join(' · ')}</small>
+      </article>)}</div></section>}
     {!!audit?.length && <section className="data-section"><h3>播报前核验</h3>{audit.map((item, i) =>
       <div className="faq" key={i}><strong>{item.product_name} · v{item.version} · {item.topic}</strong>
         <p>{item.answer}</p><small>{localTime(item.checked_at)}　{item.source}</small></div>)}</section>}

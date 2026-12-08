@@ -6,14 +6,12 @@ import threading
 import time
 import unittest
 from contextlib import ExitStack
-from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
-from catalog import PRODUCT_HEADERS
 from electron_service import Service
 from phone_watch import Observation
-from test_guided_call_flow import SyntheticDevice
+from test_article_fixtures import SyntheticDevice
 
 
 class TestHandset:
@@ -63,22 +61,16 @@ class UnattendedCalls(unittest.TestCase):
         self.stack.enter_context(patch('electron_service.TelecomWatch',side_effect=self.watch))
         self.stack.enter_context(patch('android_phone.connected_phone',return_value=('fake-adb','sim-phone')))
         self.stack.enter_context(patch('android_phone.dial',side_effect=self.dial))
-        self.worker=self.stack.enter_context(patch('electron_service.AgentWorker',side_effect=AssertionError('不应向云模型发送问题')))
         self.recorder=self.stack.enter_context(patch('electron_service.Recorder',side_effect=AssertionError('未选择录音')))
         self.prepare=self.stack.enter_context(patch('auto_calls.unattended_consent.prepare'))
         self.ask=self.stack.enter_context(patch('auto_calls.unattended_consent.ask_consent',side_effect=self.ask_consent))
-        self.stack.enter_context(patch('guided_voice._recognize',return_value='我收到了'))
+        self.recognize=self.stack.enter_context(patch('guided_voice._recognize',return_value='我收到了'))
         self.stack.enter_context(patch('voices.synthesize',return_value=b'\0\x08'*3200))
         self.stack.callback(self.shutdown)
         self.s.op_settings(audio_transport='local',input_id=11,output_id=12,key='test-only',ark_key='test-only')
         self.s.op_import_file('contacts',self.sheet('联系人',[['姓名','手机号'],['甲（模拟）','13800000001'],['乙（模拟）','13800000002']]))
         self.s.op_permission(1,'allowed','合成测试许可')
-        self.s.op_import_file('products',self.sheet('产品',[PRODUCT_HEADERS,['P',1,'测试用品','推荐介绍','审核介绍','测试来源','2020-01-01','2099-01-01','发布','耐用']]))
-        self.s.op_profile(1,['耐用'],'测试初配');self.s.op_make_queue()
         self.s.op_permission(2,'allowed','合成测试预约许可')
-        self.s.op_publish_notice(dict(code='A',version=1,name='到店预约',body='请到{{地点}}报到。',
-                                      questions=[],source='测试门店',starts='2020-01-01',ends='',status='发布'))
-        self.s.op_schedule_notice(2,'A',date.today().isoformat(),{'地点':'东区'},case_ref='TEST-2')
 
     def sheet(self,name,rows):
         f=self.root/(name+'.csv')
@@ -117,8 +109,13 @@ class UnattendedCalls(unittest.TestCase):
             time.sleep(.025)
         self.fail(f'状态未达到；批次状态 {self.s.batch.status if self.s.batch else self.s.batch_status!r}，已拨 {len(self.dials)} 通')
 
-    def start(self,notices=True):
-        return self.s.call('unattended_start',{'caller_name':'测试门店','notice_scope_checked':notices})
+    def start(self, people=(1,2), purpose='notice'):
+        article = self.s.op_article_publish('到店提醒','请携带预约凭证到东区门店。',purpose)
+        recipients = [dict(contact_id=i,params={}) for i in people]
+        check = self.s.op_article_check(article['id'],recipients)
+        self.assertTrue(check['token'],check['issues'])
+        return self.s.call('unattended_start',dict(caller_name='测试门店',article_token=check['token'],
+                                                  notice_scope_checked=purpose=='notice'))
 
     def test_local_consent_model_failure_prevents_first_dial(self):
         self.prepare.side_effect=ValueError('本地模型缺失')
@@ -162,7 +159,7 @@ class UnattendedCalls(unittest.TestCase):
         self.wait(lambda:self.s.batch is None)
         self.assertEqual(self.s.op_activity()['stats']['converted'],0)
         self.assertFalse(self.s.op_article_candidates(article['id']))
-        self.assertEqual([r['status'] for r in self.s.db.queue() if not r['article_id']],['queued','queued'])
+        self.assertTrue(all(r['article_id'] == article['id'] for r in self.s.db.queue()))
         self.assertTrue(all('文章' in prompt and '火山方舟' in prompt for _,prompt in self.prompts))
 
     def test_changed_article_or_contact_invalidates_check_before_adb(self):
@@ -211,7 +208,34 @@ class UnattendedCalls(unittest.TestCase):
         self.assertEqual(cleared['turns'],[]);self.assertFalse(cleared['body'])
         self.assertEqual(self.s.op_article_get(article['id'])['version'],2)
 
-    def test_article_product_and_legacy_product_remain_independent(self):
+    def test_product_article_answers_from_approved_price_and_archives_playout(self):
+        self.ask.side_effect=lambda *args:('yes','我同意上述安排')
+        self.recognize.return_value='标准价是多少？'
+        article=self.s.op_article_publish('随行杯','随行杯轻巧便携。\n标准价为 98 元。','product')
+        check=self.s.op_article_check(article['id'],[dict(contact_id=1,params={})])
+        with patch('article_dialogue._complete') as model:
+            self.s.call('unattended_start',dict(caller_name='模拟门店',article_token=check['token']))
+            self.wait(lambda:self.watches and self.watches[0].dispatched_once.is_set())
+            watch=self.watches[0]
+            watch.report('active')
+            self.wait(lambda:self.s.voice_phase=='listening')
+            cid=self.s.active
+            self.audio.remote_utterance()
+            def heard_answer():
+                turns=self.s.op_call_detail(cid)['article']['turns']
+                return [t for t in turns if t['event']=='played' and t['question']=='标准价是多少？']
+            self.wait(heard_answer)
+            answer,=heard_answer()
+            self.assertIn('98',answer['text'])
+            self.assertTrue(any('98' in quote['text'] for quote in answer['citations']))
+            self.assertEqual(len(self.audio.playbacks),2)
+            watch.report('ended')
+            self.wait(lambda:self.s.batch is None)
+            self.s.call('confirm_sale',dict(call_id=cid))
+            self.assertEqual(self.s.op_activity()['stats']['converted'],1)
+            model.assert_not_called()
+
+    def test_declined_article_product_does_not_start_audio(self):
         a=self.s.op_article_publish('随行杯','标准价 199 元，会员价 159 元，仅限注册会员。','product')
         selected=[dict(contact_id=1,params={})]
         check=self.s.op_article_check(a['id'],selected)
@@ -220,59 +244,14 @@ class UnattendedCalls(unittest.TestCase):
         watch=self.watches[0];watch.report('active')
         self.wait(lambda:watch.hangups==1)
         watch.report('ended');self.wait(lambda:self.s.batch is None)
-        legacy=self.s.op_start_call(1,'manual')
-        self.assertIsNone(self.s.op_call_detail(legacy['call_id'])['article'])
+        call, = self.s.op_snapshot()['calls']
+        self.assertEqual(self.s.op_call_detail(call['id'])['article']['title'],'随行杯')
+        self.assertFalse(call['recording_consent'])
+        self.assertFalse(self.audio.playbacks)
 
-    def test_checked_personal_fields_become_stale_after_source_appointment_changes(self):
-        a=self.s.op_article_publish('到店预约','请到{{地点}}报到。','notice')
-        known=next(c for c in self.s.op_article_candidates(a['id']) if c['contact_id']==2)
-        self.assertEqual(known['params'],{'地点':'东区'})
-        selected=[dict(contact_id=2,params=known['params'])]
-        check=self.s.op_article_check(a['id'],selected)
-        self.s.op_schedule_notice(2,'A',date.today().isoformat(),{'地点':'南区'},case_ref='TEST-2')
-        with self.assertRaisesRegex(ValueError,'变化'):
-            self.s.call('unattended_start',dict(caller_name='模拟门店',article_token=check['token'],notice_scope_checked=True))
-        self.assertFalse(self.dials)
-
-    def test_two_tasks_wait_for_actual_connection_and_disconnection_and_keep_notice_receipt_for_review(self):
-        self.assertEqual(self.start()['count'],2)
-        self.wait(lambda:self.watches and self.watches[0].dispatched_once.is_set())
-        first=self.watches[0]
-        self.wait(lambda:self.s._current()['dialed_at'])
-        self.assertEqual(self.prompts,[])
-        first.report('active')
-        self.wait(lambda:first.hangups==1)
-        one=self.s.active
-        self.assertFalse(self.s.db.get_call(one)['recording_consent'])
-        self.assertEqual(self.dials,['13800000001'])
-        self.worker.assert_not_called()
-        first.report('ended')
-        self.wait(lambda:len(self.watches)==2 and self.watches[1].dispatched_once.is_set())
-        self.assertIsNotNone(self.s.db.get_call(one)['ended_at'])
-        second=self.watches[1]
-        second.report('active')
-        self.wait(lambda:self.s.voice_phase=='listening' and self.s._current()['notice']['played_at'])
-        two=self.s.active
-        current=self.s._current()
-        self.assertEqual(current['automated_consent_quote'],'我同意上述安排')
-        self.assertIn('测试门店',current['automated_consent_prompt'])
-        self.assertIsNone(current['seat_confirmed_connection_at'])
-        self.audio.remote_utterance()
-        self.wait(lambda:second.hangups==1)
-        second.report('ended')
-        self.wait(lambda:self.s.batch is None and self.s.active is None)
-        receipt=self.s.op_call_detail(two)['notice']
-        self.assertEqual(receipt['suggested_quote'],'我收到了')
-        self.assertIsNone(receipt['confirmed_at'])
-        self.assertEqual([self.s.db.get_call(i)['converted'] for i in (one,two)],[0,0])
-        self.assertEqual(self.s.op_activity()['stats']['connected'],2)
-        self.assertEqual(self.dials,['13800000001','13800000002'])
-        self.assertEqual(len(self.prompts),2)
-        self.recorder.assert_not_called()
-
-    def test_opt_out_suppresses_future_contact_and_skips_unchecked_notices(self):
+    def test_opt_out_suppresses_future_contact(self):
         self.ask.side_effect=lambda *args:('opt_out','请不要再给我打电话')
-        self.assertEqual(self.start(notices=False)['count'],1)
+        self.assertEqual(self.start((1,),purpose='product')['count'],1)
         self.wait(lambda:self.watches and self.watches[0].dispatched_once.is_set())
         self.watches[0].report('active')
         self.wait(lambda:self.watches[0].hangups==1)
@@ -281,8 +260,7 @@ class UnattendedCalls(unittest.TestCase):
         customer=next(row for row in self.s.db.contacts() if row['id']==1)
         self.assertEqual(customer['permission'],'blocked')
         self.assertEqual(self.s.op_snapshot()['calls'][0]['outcome'],'declined')
-        self.assertEqual([r['status'] for r in self.s.db.queue()],['done','queued'])
-        self.worker.assert_not_called()
+        self.assertEqual([r['status'] for r in self.s.db.queue()],['done'])
         self.recorder.assert_not_called()
 
     def test_unsupported_baseline_and_ambiguous_live_calls_do_not_advance(self):
@@ -296,15 +274,51 @@ class UnattendedCalls(unittest.TestCase):
         self.assertEqual(self.dials,['13800000001'])
         self.assertEqual(self.watches[-1].hangups,0)
         self.assertFalse(self.s._current()['phone_hangup_available'])
-        self.ask.assert_not_called();self.worker.assert_not_called()
+        self.ask.assert_not_called()
+
+    def test_opt_out_while_consent_recognition_finishes_after_hangup(self):
+        def recognize_after_hangup(*args):
+            self.watches[0].report('ended')
+            self.wait(lambda:self.s.handset.state=='disconnected')
+            return 'opt_out','不要再打了'
+        self.ask.side_effect=recognize_after_hangup
+        self.start((1,),purpose='product')
+        self.wait(lambda:self.watches and self.watches[0].dispatched_once.is_set())
+        self.watches[0].report('active')
+        self.wait(lambda:self.s.batch is None)
+        self.assertEqual(self.s.db.contacts()[0]['permission'],'blocked')
+        self.assertEqual(self.s.op_snapshot()['calls'][0]['outcome'],'declined')
+        self.assertFalse(self.watches[0].hangup_sent)
+
+    def test_guided_withdrawal_applies_to_ended_call_after_audio_was_released(self):
+        recognizing=threading.Event();release=threading.Event()
+        def slow_asr(*_):
+            recognizing.set()
+            if not release.wait(8):raise RuntimeError('测试识别等待超时')
+            return '请停止录音'
+        with patch('guided_voice._recognize',side_effect=slow_asr):
+            self.start((2,))
+            self.wait(lambda:self.watches and self.watches[0].dispatched_once.is_set())
+            watch=self.watches[0];watch.report('active')
+            self.wait(lambda:self.s.voice_phase=='listening')
+            ident=self.s.active
+            try:
+                self.audio.remote_utterance()
+                self.assertTrue(recognizing.wait(3))
+                watch.report('ended')
+                self.wait(lambda:self.s.db.get_call(ident)['ended_at'])
+                self.assertTrue(self.audio.released.is_set())
+                self.s.db.save_transcript(ident,'结束前的测试转写')
+            finally:release.set()
+            self.wait(lambda:not self.s.db.get_call(ident)['recording_consent'])
+            self.assertFalse(self.s.db.get_call(ident)['transcript'])
+            self.assertEqual(len(self.audio.playbacks),1)
 
     def test_handoff_pauses_batch_and_keeps_the_verified_customer_line(self):
-        self.s.op_permission(1,'pending')
-        self.s.op_schedule_notice(2,'A',date.today().isoformat(),{'地点':'西区'},case_ref='TEST-3')
         self.assertEqual(self.start()['count'],2)
         self.wait(lambda:self.watches and self.watches[0].dispatched_once.is_set())
         self.watches[0].report('active')
-        self.wait(lambda:self.s.voice_phase=='listening' and self.s._current()['notice']['played_at'])
+        self.wait(lambda:self.s.voice_phase=='listening')
         current=self.s.active
         self.s.call('handoff',{'call_id':current})
         self.wait(lambda:self.s.batch is None)
@@ -312,7 +326,7 @@ class UnattendedCalls(unittest.TestCase):
         self.assertEqual(self.s._current()['phone_state'],'active')
         self.assertFalse(self.s.bot)
         self.assertFalse(self.watches[0].hangup_sent)
-        self.assertEqual(self.dials,['13800000002'])
+        self.assertEqual(self.dials,['13800000001'])
         self.assertEqual(self.s.db.queue()[-1]['status'],'queued')
 
     def test_stop_during_consent_rejects_late_yes_and_never_dials_next(self):
@@ -335,10 +349,8 @@ class UnattendedCalls(unittest.TestCase):
         self.watches[0].report('ended')
         self.wait(lambda:self.s.db.get_call(old)['phone_ended_at'])
         self.s.call('finish',{'call_id':old,'outcome':'connected'})
-        new=self.s.op_start_call(2,'manual',True)['call_id']
         with self.assertRaises(ValueError):self.s.call('hangup_call',{'call_id':old})
-        self.assertEqual(self.s.active,new);self.assertEqual(self.watches[0].hangups,1)
+        self.assertEqual(self.watches[0].hangups,1)
         self.assertIsNone(self.s.db.get_call(old)['automated_consent_quote'])
-        self.assertFalse(self.s.db.get_call(new)['recording_consent'])
         self.assertEqual(self.dials,['13800000001'])
-        self.worker.assert_not_called();self.recorder.assert_not_called()
+        self.recorder.assert_not_called()

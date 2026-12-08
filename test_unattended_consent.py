@@ -88,6 +88,17 @@ class ConsentTests(unittest.TestCase):
                 self.assertEqual(result,(decision,words[-1]))
                 self.assertEqual(dev.events.count('input'),2)
 
+    def test_captured_refusals_survive_hangup_but_late_yes_does_not(self):
+        for text,expected in [('不要再打了？','opt_out'),('我不同意？','no'),('请停止录音','no'),('我同意','cancelled')]:
+            with self.subTest(text=text):
+                current=threading.Event();current.set()
+                def recognize(_):
+                    current.clear()
+                    return text
+                result,dev,_=self.run_ask(recognize,[self.speech],current.is_set)
+                self.assertEqual(result,(expected,'' if expected=='cancelled' else text))
+                self.assertEqual(dev.events.count('input'),1)
+
     def test_silence_and_a_clipped_initial_utterance_never_grant_consent(self):
         for frames in [[0]*24, [1500]*12+[0]*20]:
             result,_,asr=self.run_ask(['同意本次通话'],[frames])

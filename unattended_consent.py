@@ -33,12 +33,13 @@ def _decision(quote):
     phrase = re.sub(r'\s+', '', phrase)
     if phrase in _YES:
         return 'yes'
-    if '?' in phrase:
-        return 'unclear'
-    decline = _decline_kind(_utterance(phrase))
+    normalized = _utterance(phrase)
+    decline = _decline_kind(normalized)
     if decline == 'opt_out':
         return 'opt_out'
-    if decline or phrase in _NO or _explicit_withdrawal(phrase) or any(s in phrase for s in ('不同意','不愿意','不接受')):
+    if (decline or normalized in _NO or _explicit_withdrawal(normalized)
+            or any(s in phrase for s in ('不同意','不愿意','不接受'))
+            or re.search(r'(?:如果|除非).*(?:不要|不用|不)(?:录音|转写|云处理).*同意',normalized)):
         return 'no'
     return 'unclear'
 
@@ -128,15 +129,14 @@ def _listen(sd, device, rate, is_current):
                            blocksize=rate*FRAME_MS//1000,callback=capture):
         end = time.monotonic() + _RESPONSE_SECONDS
         while True:
-            _check(is_current)
             remaining = end - time.monotonic()
             if remaining <= 0:
                 return None
             try:
                 value = response.get(timeout=min(.08,remaining))
             except queue.Empty:
+                _check(is_current)
                 continue
-            _check(is_current)
             if isinstance(value,Exception):
                 raise value
             return value
@@ -173,9 +173,13 @@ def ask_consent(config, voice_id, text, is_current, recognize=None):
             pcm = _listen(sd,source,in_rate,is_current)
             if pcm is None:
                 return 'timeout',''
-            quote = _local_result(recognize,is_current,pcm)
+            # A complete response was captured on this line. Finish its local ASR
+            # even if the handset disconnects, but never act on a late opt-in.
+            quote = recognize(pcm)
             del pcm
             decision = _decision(quote)
+            if decision in ('opt_out','no'):
+                return decision,quote
             _check(is_current)
             if decision!='unclear':
                 return decision,quote

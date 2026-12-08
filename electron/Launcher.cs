@@ -15,8 +15,14 @@ internal static class Launcher
     private static void Main()
     {
         string version = typeof(Launcher).Assembly.GetName().Version.ToString(3);
-        string directory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "发布版", version, "成分知了");
+        string release = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "发布版");
+        string directory = Path.Combine(release, "成分知了");
         string application = Path.Combine(directory, "成分知了.exe");
+        if (!File.Exists(application))
+        {
+            directory = Path.Combine(release, version, "成分知了");
+            application = Path.Combine(directory, "成分知了.exe");
+        }
         if (!File.Exists(application))
         {
             MessageBox.Show("请从完整的 Windows 发行目录打开成分知了。", "发行目录不完整", MessageBoxButtons.OK, MessageBoxIcon.Information);

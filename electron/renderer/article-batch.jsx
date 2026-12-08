@@ -93,7 +93,7 @@ function BatchPreparation({article, close, refresh, notify, callerName, demo}) {
   </>;
 }
 
-export default function ArticleBatch({s, close, legacy, refresh, notify}) {
+export default function ArticleBatch({s, close, refresh, notify}) {
   const dialogRef=useRef(null);
   const articles=(s.articles||[]).filter(a=>a.enabled);
   const [id,select]=useState('');
@@ -115,8 +115,7 @@ export default function ArticleBatch({s, close, legacy, refresh, notify}) {
       </select></Field>
       {!articles.length&&<p className="source">请先在「话术手册」上传并启用一篇文章。</p>}
       {article && <BatchPreparation key={article.id+':'+article.version} article={article} close={close}
-        refresh={refresh} notify={notify} demo={s.sdk_demo_enabled} callerName={s.settings.caller_name}/>}
+        refresh={refresh} notify={notify} demo={s.article_demo_enabled} callerName={s.settings.caller_name}/>}
     </div>
-    {!s.sdk_demo_enabled && <footer><button className="article-link" onClick={()=>{close();legacy();}}>使用旧排期拨打</button></footer>}
   </dialog>,document.body);
 }

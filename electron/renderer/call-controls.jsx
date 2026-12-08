@@ -20,8 +20,7 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
   const call = s.active;
   if (!call) return null;
   const notice=call.purpose==='notice';
-  const article=Boolean(call.article_id);
-  const modelName=s.sdk_demo_model==='fixture'?'离线模拟模型':article||call.inference_provider==='ark'?'火山方舟 DeepSeek-V4.1-Flash':'OpenAI';
+  const modelName=s.article_demo_enabled?'本机模拟':'火山方舟 DeepSeek-V4.1-Flash';
   const rtc=call.audio_transport==='rtc';
   const audioReady=!rtc||Boolean(call.rtc_consent_at);
   const disconnected=call.phone_state==='disconnected';
@@ -52,13 +51,14 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
       title: '登记本次通话同意',
       hint: '先告知本通目的、服务提供方、处理范围和保存期限，按客户实际答复登记。',
       fields: [
-        { key:'consent',type:'checkbox',label:'客户同意本通 AI 参与、录音及百炼语音和摘要处理',required:true },
+        { key:'consent',type:'checkbox',label:s.article_demo_enabled?'模拟客户同意参与本通本地演练':'客户同意本通 AI 参与、录音及百炼语音转写',required:true },
         ...(call.voice_provider==='fish'?[{key:'fish',type:'checkbox',label:'允许 Fish Audio 合成本通语音',note:'告知客户，实际播报的文字（含本次通知的专属字段）会发送至 Fish Audio。'}]:[]),
-        ...(call.inference_provider==='ark'?[{key:'arkAnalysis',type:'checkbox',label:'允许通话结束后由方舟 DeepSeek 分析本通转写文字',initial:!!call.ark_analysis_consent_at}]:[]),
+        ...(!s.article_demo_enabled?[{key:'arkAnalysis',type:'checkbox',label:'允许通话结束后由方舟 DeepSeek 分析本通转写文字',initial:!!call.ark_analysis_consent_at}]:[]),
         ...(rtc?[{key:'rtc',type:'checkbox',label:'允许火山 RTC 实时传输本通双方语音',initial:!!call.rtc_consent_at}]:[]),
-        ...((article||!notice)?[{key:'sdk',type:'checkbox',label:'允许使用'+modelName+'判断客户问题',initial:!!call.sdk_authorized,note:article?'本通必要问句和文章标准段落将交给火山方舟，专属字段在本机替换。':'本通必要的问题文字和对应产品目录将交给选定服务商。'}]:[]),
+        {key:'article',type:'checkbox',label:'允许使用'+modelName+'回答文章问题',initial:!!call.article_authorized,
+          note:s.article_demo_enabled?'本次文章演练在本机完成。':'必要问句和文章标准段落将交给火山方舟，专属字段在本机替换。'},
       ],
-      confirm: '登记同意',submit:v=>currentCall('consent',{sdk_authorized:!!v.sdk,sdk_provider:article?'ark':call.inference_provider,rtc_authorized:!!v.rtc,ark_analysis_authorized:!!v.arkAnalysis,fish_authorized:!!v.fish}),
+      confirm: '登记同意',submit:v=>currentCall('consent',{article_authorized:!!v.article,rtc_authorized:!!v.rtc,ark_analysis_authorized:!!v.arkAnalysis,fish_authorized:!!v.fish}),
     });
   }
 
@@ -78,11 +78,11 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
         { key:'connected', type:'checkbox', label:'本通实际已接通', when:canConfirm },
         ...(notice ? [
           {key:'receipt',type:'select',label:'通知处理',initial:'keep',options:[['keep','保留播报状态'],['follow_up','仍需跟进'],['confirm','坐席确认客户已收悉']]},
-          {key:'quote',type:'area',label:'坐席核实的客户答复',initial:call.article?.suggested_quote||call.notice?.suggested_quote||'',required:true,when:v=>v.receipt==='confirm'},
+          {key:'quote',type:'area',label:'坐席核实的客户答复',initial:call.article?.suggested_quote||'',required:true,when:v=>v.receipt==='confirm'},
         ] : [{ key:'converted', type:'checkbox', label:'已成交（已核实本通成交）', when:answered }]),
         ...(!disconnected?[{ key:'ended', type:'checkbox', label:'已确认本次通话结束或未接通', required:true }]:[]),
       ],
-      confirm:s.sdk_demo_enabled?'保存并结束':'保存结果',
+      confirm:s.article_demo_enabled?'保存并结束':'保存结果',
       submit:value => currentCall('finish', { outcome:value.outcome, phone_end_checked:Boolean(value.ended), connected:answered(value), converted:Boolean(!notice && answered(value) && value.converted),
         ...(notice?{notice_result:{action:value.receipt,quote:value.quote||''}}:{}) }),
     });
@@ -96,25 +96,18 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
     <div className="live-meta">
       <span aria-live="polite">{phoneLabel}{disconnected&&cause?' · '+cause:''}</span>
       {live&&<span><i className={'small-dot '+(call.recording_consent ? 'allowed' : 'pending')}/>{call.recording_consent ? '本通已获同意' : '等待登记本次同意'}</span>}
-      <span>{s.sdk_demo_enabled?(notice?'本机模拟':'文字演示'):s.recording ? '正在录音' : '未录音'}</span><span>{s.single_auto?.active?'单通自动运行中':s.bot?'AI 对话中':'AI 已停止'}</span>
+      <span>{s.article_demo_enabled?(notice?'本机模拟':'文字演示'):s.recording ? '正在录音' : '未录音'}</span><span>{s.single_auto?.active?'文章对话中':s.bot?'AI 对话中':'AI 已停止'}</span>
     </div>
-    {article && <div className="notice-outcome"><b>{call.article_title} · v{call.article_version}</b>
-      {call.notice?.suggested_quote&&<p>待坐席核对　“{call.notice.suggested_quote}”</p>}</div>}
-    {notice&&!article&&<div className="notice-outcome"><b>客户通知 · {call.notice?.name}</b>　{call.notice?.played_at?'已播完':call.notice?.auditioned_at?'本机试听已播完':'未播完'}
-      {call.notice?.suggested_quote&&<p>待坐席核对　“{call.notice.suggested_quote}”</p>}</div>}
+    <div className="article-outcome"><b>{call.article_title} · v{call.article_version}</b>
+      {call.article?.suggested_quote&&<p>待坐席核对　“{call.article.suggested_quote}”</p>}</div>
     <div className="flow-actions">
       {live&&!batch&&manualCheck&&!call.dialed_at && <Btn icon={PhoneCall} onClick={() => markCall(false)}>确认已拨出</Btn>}
       {live&&!batch&&manualCheck&&!call.connected_at && <Btn icon={Phone} kind="primary" onClick={() => markCall(true)}>确认已接通</Btn>}
       {live&&!batch&&(call.recording_consent ? <>
-        {!s.sdk_demo_enabled&&<Btn icon={Mic} disabled={!s.recording && Boolean(call.recording)} onClick={() => act(() => currentCall(s.recording ? 'record_stop' : 'record_start'))}>{s.recording ? '停止录音' : '开始录音'}</Btn>}
-        {s.single_auto?.active||s.bot?<Btn icon={Phone} kind="primary" onClick={()=>act(()=>currentCall('handoff'),'AI 已停止，请坐席在当前通话中接手。')}>人工接手</Btn>:article?<>
-          <Btn icon={AudioLines} kind="primary" disabled={!call.connected_at||!call.sdk_authorized||!audioReady} onClick={()=>act(()=>currentCall('bot_start',{mode:'article'}))}>开始文章对话</Btn>
-          {!call.sdk_authorized&&<Btn kind="quiet" onClick={confirmConsent}>补充文字模型授权</Btn>}
-        </>:notice?
-          <Btn icon={AudioLines} kind="primary" disabled={!call.connected_at||!audioReady} onClick={()=>act(()=>currentCall('bot_start',{mode:'notice'}),'本通通知已开启。')}>开始通知</Btn>:<>
-          <Btn icon={AudioLines} kind="primary" disabled={!call.connected_at||!call.sdk_authorized||!audioReady} onClick={()=>act(()=>currentCall('bot_start',{mode:'sdk'}),'单通自动已启动。')}>开启单通自动</Btn>
-          {!call.sdk_authorized&&<Btn kind="quiet" onClick={confirmConsent}>补充文字模型授权</Btn>}
-          {!s.sdk_demo_enabled&&<Btn kind="quiet" disabled={!audioReady} onClick={()=>act(()=>currentCall('bot_start'))}>使用本地规则对话</Btn>}
+        {!s.article_demo_enabled&&<Btn icon={Mic} disabled={!s.recording && Boolean(call.recording)} onClick={() => act(() => currentCall(s.recording ? 'record_stop' : 'record_start'))}>{s.recording ? '停止录音' : '开始录音'}</Btn>}
+        {s.single_auto?.active||s.bot?<Btn icon={Phone} kind="primary" onClick={()=>act(()=>currentCall('handoff'),'AI 已停止，请坐席在当前通话中接手。')}>人工接手</Btn>:<>
+          <Btn icon={AudioLines} kind="primary" disabled={!call.connected_at||!call.article_authorized||!audioReady} onClick={()=>act(()=>currentCall('bot_start'))}>开始文章对话</Btn>
+          {!call.article_authorized&&<Btn kind="quiet" onClick={confirmConsent}>补充文字模型授权</Btn>}
         </>}
         {rtc&&!audioReady&&<Btn kind="quiet" onClick={confirmConsent}>补充 RTC 语音授权</Btn>}
         {call.voice_provider==='fish'&&!call.fish_consent_at&&<Btn kind="quiet" onClick={confirmConsent}>补充 Fish Audio 授权</Btn>}

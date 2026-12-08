@@ -13,7 +13,7 @@ function matches(call, keyword, from, to) {
   if ((from && day < from) || (to && day > to)) return false;
   if (!keyword) return true;
   return [call.name, call.phone, mask(call.phone), outcome[call.outcome], call.converted ? '已成交' : '',
-    call.purpose === 'notice' ? '客户通知' : '产品推荐', call.article_title, call.notice_name, call.case_ref]
+    call.purpose === 'notice' ? '消息通知' : '产品介绍', call.article_title, call.notice_name, call.case_ref]
     .some(value => value && String(value).toLowerCase().includes(keyword));
 }
 
@@ -24,16 +24,16 @@ function ArchiveRow({call, open}) {
     <button type="button" className="archive-row" onClick={event => open(call.id, event.currentTarget)}>
       <span className="archive-when"><time>{day}</time><small>{time}</small></span>
       <span><strong>{call.name || '未填写姓名'}</strong><small>{mask(call.phone)}</small></span>
-      <span><span>{call.article_title || (notice ? call.notice_name || '客户通知' : '产品推荐')}</span>
+      <span><span>{call.article_title || (notice ? call.notice_name || '历史通知' : '历史通话')}</span>
         {call.article_title ? <small>{notice?'消息通知':'产品介绍'} · v{call.article_version}</small>
-          : notice && <small>{['客户通知', call.case_ref].filter(Boolean).join(' · ')}</small>}</span>
+          : notice && <small>{['历史通知', call.case_ref].filter(Boolean).join(' · ')}</small>}</span>
       <span><Badge value={call.outcome} text={outcome[call.outcome]}/>{!!call.converted && <small>已成交</small>}</span>
       <ChevronRight size={18} aria-hidden="true"/>
     </button>
   </li>;
 }
 
-export default function Archive({s, act, dialog}) {
+export default function Archive({s, act, dialog, contact, clearContact}) {
   const [search, setSearch] = useState('');
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
@@ -49,11 +49,11 @@ export default function Archive({s, act, dialog}) {
   const badRange = Boolean(from && to && from > to);
   const rows = useMemo(() => {
     const keyword = search.trim().toLowerCase();
-    return badRange ? [] : s.calls.filter(call => matches(call, keyword, from, to));
-  }, [s.calls, search, from, to, badRange]);
+    return badRange ? [] : s.calls.filter(call => (!contact || contact.id === call.contact_id) && matches(call, keyword, from, to));
+  }, [s.calls, search, from, to, badRange, contact]);
   const pages = Math.max(1, Math.ceil(rows.length / pageSize));
   const currentPage = Math.min(page, pages);
-  const filtered = Boolean(search || from || to);
+  const filtered = Boolean(search || from || to || contact);
 
   useLayoutEffect(() => {
     if (viewport.current) viewport.current.scrollTop = 0;
@@ -81,13 +81,14 @@ export default function Archive({s, act, dialog}) {
   }
 
   function clear() {
-    setSearch(''); setFrom(''); setTo(''); setPage(1);
+    clearContact(); setSearch(''); setFrom(''); setTo(''); setPage(1);
   }
 
   return <div className="archive-viewport">
     <div className={'archive-track' + (showDetail ? ' show-detail' : '')}>
       <section className="archive-screen archive-list" aria-label="通话记录列表" inert={showDetail}>
         <div className="archive-filters">
+          {contact && <span className="source">{contact.name}的通话记录</span>}
           <SearchBox v={search} set={value => {setSearch(value); setPage(1);}} placeholder="搜索客户、号码或结果"/>
           <div className="archive-dates" role="group" aria-label="通话日期">
             <span>通话日期</span>

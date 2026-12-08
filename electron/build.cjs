@@ -4,15 +4,18 @@ const path=require('node:path');
 const os=require('node:os');
 const {createPackage}=require('@electron/asar');
 const {rcedit}=require('rcedit');
-const esbuild=require('esbuild');
 const meta=require('./package.json');
+const VOICE_FILES=[
+  'model.onnx','tokens.txt','lexicon.txt','phone.fst','date.fst','number.fst','new_heteronym.fst',
+  'LICENSE.txt','NOTICE.txt','THIRD-PARTY.txt','asr/model.int8.onnx','asr/tokens.txt'
+];
 
 async function portableTemplate(){
   // The only configuration the packager may read is this checked-in public template.
   const template=JSON.parse(await fs.readFile(path.join(__dirname,'portable-settings.template.json'),'utf8'));
-  const defaults={schema_version:1,rtc_budget:10000,audio_transport:'rtc',inference_provider:'ark',
+  const defaults={schema_version:1,rtc_budget:10000,audio_transport:'rtc',
     asr_provider:'local',voice_provider:'local',voice_id:'qinghe',auto_analyze:false};
-  for(const key of ['caller_name','rtc_app_id','rtc_app_key','ark_key','openai_key','key','workspace_id',
+  for(const key of ['caller_name','rtc_app_id','rtc_app_key','ark_key','key','workspace_id',
     'fish_key','input_device','output_device','caller_device','agent_device'])defaults[key]='';
   if(!template||Object.keys(template).length!==Object.keys(defaults).length ||
      Object.entries(defaults).some(([key,value])=>template[key]!==value))
@@ -22,42 +25,14 @@ async function portableTemplate(){
 }
 
 async function archiveUi(staging,destination){
-  for(const file of ['main.cjs','preload.cjs','rtc-host.cjs','rtc-preload.cjs','icon.ico']) await fs.copyFile(path.join(__dirname,file),path.join(staging,file));
+  for(const file of ['main.cjs','desk-access.cjs','preload.cjs','rtc-host.cjs','rtc-preload.cjs','icon.ico']) await fs.copyFile(path.join(__dirname,file),path.join(staging,file));
   await fs.cp(path.join(__dirname,'ui-dist'),path.join(staging,'ui-dist'),{recursive:true});
   await fs.writeFile(path.join(staging,'package.json'),JSON.stringify({name:meta.name,productName:meta.productName,version:meta.version,main:meta.main}));
   await createPackage(staging,destination);
 }
 
-async function bundleWorker(resources){
-  const output = path.join(resources,'agents-worker.mjs');
-  const result = await esbuild.build({
-    absWorkingDir:__dirname, entryPoints:['agents-worker.mjs'], outfile:output,
-    platform:'node',format:'esm',bundle:true,target:'node22',metafile:true,
-    banner:{js:"import {createRequire as __nodeRequire} from 'node:module'; const require=__nodeRequire(import.meta.url);"},
-    legalComments:'eof',
-  });
-  const packages = new Set();
-  for(const file of Object.keys(result.metafile.inputs)){
-    const match=file.match(/(?:^|\/)node_modules\/((?:@[^/]+\/)?[^/]+)/);
-    if(match)packages.add(match[1]);
-  }
-  const notices=[];
-  for(const dep of [...packages].sort()){
-    const directory=path.join(__dirname,'node_modules',dep);
-    let included=false;
-    for(const name of await fs.readdir(directory)){
-      if(/^(licen[sc]e|notice|copying)(\.|$)/i.test(name)){
-        notices.push(`${dep} / ${name}\n${await fs.readFile(path.join(directory,name),'utf8')}`);included=true;
-      }
-    }
-    if(!included){const info=JSON.parse(await fs.readFile(path.join(directory,'package.json'),'utf8'));notices.push(`${dep}: ${JSON.stringify(info.license||'see package')}`);}
-  }
-  await fs.writeFile(path.join(resources,'agents-licenses.txt'),notices.join('\n\n'));
-}
-
 async function build(){
   if(process.platform!=='win32')throw Error('请在 Windows 上打包桌面版。');
-  if(process.argv[2]==='--worker-only') { const dir=path.resolve(process.argv[3]);await fs.mkdir(dir,{recursive:true});await bundleWorker(dir);return; }
   if(process.argv[2]==='--refresh-ui') {
     const destination=path.resolve(__dirname,'..','发布版',meta.productName,'resources','app.asar');
     await fs.access(destination);
@@ -90,11 +65,10 @@ async function build(){
     await fs.copyFile(engine,path.join(directory,'resources','call-engine.exe'));
     const voiceDest=path.join(directory,'resources','voices');
     await fs.mkdir(path.join(voiceDest,'asr'),{recursive:true});
-    for(const filename of ['model.onnx','tokens.txt','lexicon.txt','phone.fst','date.fst','number.fst','speakers.txt','LICENSE.txt','NOTICE.txt','THIRD-PARTY.txt','asr/model.int8.onnx','asr/tokens.txt']){
+    for(const filename of VOICE_FILES){
       await fs.copyFile(path.join(__dirname,'.voice-model',filename),path.join(voiceDest,filename));
     }
-    await bundleWorker(path.join(directory,'resources'));
-    for (const file of ['使用说明.md','产品问答模板.csv','客户导入模板.csv','客户初配资料模板.csv']) {
+    for (const file of ['使用说明.md','客户导入模板.csv']) {
       await fs.copyFile(path.join(__dirname,'..',file),path.join(directory,file));
     }
     const notices=[];

@@ -51,10 +51,9 @@ class Batch:
     silence_timeout=45
     call_timeout=600
 
-    def __init__(self,service,tasks,phone,caller,record,note,article=False):
+    def __init__(self,service,tasks,phone,caller,record,note):
         self.s,self.tasks,self.phone=service,tasks,phone
         self.caller,self.record,self.note=caller,record,note
-        self.article=article
         self.day=date.today()
         self.cancel=threading.Event()
         self.call_id=None
@@ -82,15 +81,10 @@ class Batch:
                     self.message(f'第 {index}/{len(self.tasks)} 项 · 核对手机和任务')
                     rows=[r for r in s.db.queue() if r['id']==qid and r['status']=='queued']
                     if not rows:
-                        if self.article:raise ValueError('文章名单已变化，请重新检查。')
-                        continue
+                        raise ValueError('文章名单已变化，请重新检查。')
                     row=rows[0]
                     if (row['contact_id'],row['phone'],row['purpose'])!=(contact,number,purpose):
-                        if self.article:raise ValueError('文章名单的客户、号码或用途已变化，请重新检查。')
-                        continue
-                    if not self.article:
-                        if purpose=='product' and not s.catalog.options(contact):continue
-                        if purpose=='notice' and s.op_preview_notice(qid)['revision']!=revision:continue
+                        raise ValueError('文章名单的客户、号码或用途已变化，请重新检查。')
                     self.end_reason=''
                     self.keep_line=False
                     self.call_id=s._start_call(qid,'adb',purpose=='notice',revision,self.phone[1],
@@ -165,16 +159,12 @@ class Batch:
                 cfg=dict(s.config);voice=s.voice_id
                 external=[]
                 if c['audio_transport']=='rtc':external.append('双方语音通过火山实时音频传输')
-                if self.article:
-                    external.append('必要的问题文字和本次文章资料由火山方舟处理')
-                elif c['purpose']=='product':
-                    model='火山方舟' if c['inference_provider']=='ark' else 'OpenAI'
-                    external.append('必要问题文字和产品目录由'+model+'处理')
+                external.append('必要的问题文字和本次文章资料由火山方舟处理')
                 if c['voice_provider']=='fish':external.append('需要播报的文字由 Fish Audio 合成')
                 if cfg['asr_provider']=='dashscope':external.append('您的来话由北京百炼识别')
                 if self.record:external.append('本次通话会录音')
                 if self.record and cfg['auto_analyze']:
-                    external.append('录音由北京百炼转写，转写文字由'+('火山方舟' if c['inference_provider']=='ark' else '北京百炼')+'分析')
+                    external.append('录音由北京百炼转写，转写文字由火山方舟分析')
                 purpose='向您介绍产品' if c['purpose']=='product' else '向您传达您已同意接收的通知'
                 disclosure='。'.join(external)
                 prompt=f'您好，我是{self.caller}的人工智能语音助手，本次来电是为了{purpose}。{disclosure}。{self.note}请完整说出您是否接受上述安排。'
@@ -183,24 +173,26 @@ class Batch:
                 with s.lock:
                     return (self.current(cid) and s.handset is h and h.live and not h.automation_interrupted
                             and not h.pending and s.db.may_ask_consent(cid)
-                            and (not self.article or s._article_task_current(c['queue_id'],revision)))
+                            and s._article_task_current(c['queue_id'],revision))
             decision,quote=unattended_consent.ask_consent(cfg,voice,prompt,allowed,recognize)
             with s.lock:
+                if decision=='opt_out':
+                    s.db.set_permission(c['contact_id'],'blocked','本通客户明确要求停止联系')
+                    if s.active==cid:
+                        s.disposition=result='declined'
                 if not self.current(cid):return
                 if h.state=='disconnected' or h.transition:continue
-                if not allowed():raise ValueError('授权询问期间，通话状态或联系许可发生变化。')
+                if decision!='opt_out' and not allowed():raise ValueError('授权询问期间，通话状态或联系许可发生变化。')
                 if decision!='yes':
-                    if decision=='opt_out':
-                        s.db.set_permission(c['contact_id'],'blocked','本通客户明确要求停止联系');s.disposition='declined'
                     result=s.disposition or 'connected'
                     s.db.log('permission','本通未获明确授权，结束呼叫。',cid)
                     s._hangup(cid);phase='release';deadline=time.monotonic()+self.release_timeout
                     continue
-                s._grant_consent(sdk_authorized=self.article or c['purpose']=='product',fish_authorized=c['voice_provider']=='fish',
-                    sdk_provider=c['inference_provider'],rtc_authorized=c['audio_transport']=='rtc',
+                s._grant_consent(article_authorized=True,fish_authorized=c['voice_provider']=='fish',
+                    rtc_authorized=c['audio_transport']=='rtc',
                     ark_analysis_authorized=self.record and cfg['auto_analyze'] and c['inference_provider']=='ark',
                     verbal=(prompt,quote,self.record,self.record and cfg['auto_analyze']))
                 if self.record:s.op_record_start()
-                s.op_bot_start('article' if self.article else ('notice' if c['purpose']=='notice' else 'sdk'))
+                s.op_bot_start('article')
                 self.last_activity=time.monotonic()
                 phase='talk';self.message('已获口头同意 · AI 正在通话')

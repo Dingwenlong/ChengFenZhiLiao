@@ -45,9 +45,8 @@ def room_token(app_id, key, room, uid, issued, expiry):
     def field(data):
         return struct.pack('<H',len(data))+data
     message=struct.pack('<III',secrets.randbelow(99999999)+1,issued,expiry)+field(room.encode())+field(uid.encode())
-    # PrivPublishStream expands into audio/video/data sub-privileges in the official generator.
-    # The clients themselves publish and subscribe AUDIO only.
-    message+=struct.pack('<H',5)+b''.join(struct.pack('<HI',p,expiry) for p in range(5))
+    # v001 PrivPublishAudioStream and PrivSubscribeStream.
+    message+=struct.pack('<H',2)+b''.join(struct.pack('<HI',p,expiry) for p in (1,4))
     signature=hmac.new(key.encode(),message,hashlib.sha256).digest()
     return '001'+app_id+base64.b64encode(field(message)+field(signature)).decode('ascii')
 
@@ -136,7 +135,7 @@ class RtcMedia:
             # Tokens cannot live beyond this workstation's remaining assigned room time.
             today=datetime.fromtimestamp(now,CHINA)
             month_end=(today.replace(day=28,hour=0,minute=0,second=0,microsecond=0)+timedelta(days=4)).replace(day=1)
-            expires=min(now+86400,now+((self.limit-used)//2+1)*60,int(month_end.timestamp()))
+            expires=min(now+1800,now+((self.limit-used)//2+1)*60,int(month_end.timestamp()))
             self.expiry=time.monotonic()+expires-now
             room='c'+secrets.token_hex(16)
             token={role:room_token(self.app_id,self.key,room,role,now,expires) for role in ('phone','agent')}
@@ -200,6 +199,8 @@ class RtcMedia:
             elif kind=='sent':
                 turn=self.turn
                 if turn and turn[0]==msg.get('turn'):turn[2].set()
+        except RuntimeError as exc:
+            self._fail('RTC 来话处理失败：'+str(exc))
         except (KeyError,TypeError,ValueError,OSError,queue.Full):
             self._fail('RTC 媒体中断或缓冲区溢出。')
 

@@ -6,8 +6,9 @@ import queue
 import sys
 import threading
 import time
+import traceback
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from datetime import date
 from pathlib import Path
 
@@ -21,15 +22,12 @@ from article_runs import ArticleRuns, current_task
 from phone_watch import TelecomWatch
 import volc_rtc
 from ai_service import analyze, transcribe
-from catalog import Catalog, _now
-from customer_needs import CustomerNeeds
+from answer_rules import _decline_kind, _explicit_withdrawal, _utterance
+from article_demo import demo_mode, seed_demo
+from call_archive import archive_rows, read_history
 from guided_voice import GuidedAgent
 import voices
-from media import Recorder, devices, _ffmpeg
-from product_dialogue import ProductDialogue, SdkDialogue
-from sdk_client import AgentWorker
-from sdk_sessions import SdkReceipts, demo_mode, seed_demo
-from notices import NoticeBook, NoticeDialogue, RECIPIENT_HEADERS, public_receipt
+from media import Recorder, RecordingPublishError, devices, _ffmpeg
 from store import Store
 
 PHASE_LABELS = {
@@ -72,6 +70,12 @@ def positive(value):
     return value
 
 
+def local_import_path(raw):
+    if not isinstance(raw, (str, Path)) or str(raw).replace('/', '\\').startswith('\\\\'):
+        raise ValueError('请选择本机文件。')
+    return Path(raw)
+
+
 def post_consent_error(call,kind):
     if not call['recording_consent'] or call['outcome']=='active':
         return '需要已结束且同意云处理的通话。'
@@ -80,7 +84,7 @@ def post_consent_error(call,kind):
     if call['automated_post'] is not None or call['automated_record'] is not None or call['automated_consent_quote']:
         if call['automated_post']!=1 or not call['automated_consent_quote'] or not call['automated_consent_prompt']:
             return '本通未授权事后云转写或分析。'
-    if kind in ('facts','both') and call['inference_provider']=='ark' and not call['ark_analysis_consent_at']:
+    if kind in ('facts','both') and not call['ark_analysis_consent_at']:
         return '本通未登记由火山方舟处理转写文字的授权。'
     return ''
 
@@ -96,10 +100,6 @@ class Service:
         self.articles = ArticleBook(self.db)
         self.article_runs = ArticleRuns(self.db,self.articles)
         self.article_demo_tasks = []
-        self.notices = NoticeBook(self.db)
-        self.sdk_receipts = SdkReceipts(self.db)
-        self.catalog = Catalog(self.folder)
-        self.profiles = CustomerNeeds(self.folder)
         self.record_dir = self.folder / 'recordings'
         self.record_dir.mkdir(exist_ok=True)
         self.recovered = self.db.recover_interrupted()
@@ -107,42 +107,38 @@ class Service:
         self.config = dict(caller_name='',key=os.getenv('DASHSCOPE_API_KEY', ''), workspace_id=os.getenv('DASHSCOPE_WORKSPACE_ID', ''),
                            asr_provider='dashscope' if os.getenv('DASHSCOPE_API_KEY','').strip() else 'local',
                            caller_device='', agent_device='', input_id=None, output_id=None, auto_analyze=False,
-                           openai_key=os.getenv('OPENAI_API_KEY',''),
-                           inference_provider='ark', audio_transport='rtc', rtc_budget=volc_rtc.FREE_MINUTES,
+                           audio_transport='rtc', rtc_budget=volc_rtc.FREE_MINUTES,
                            ark_key='' if self.demo_model else os.getenv('ARK_API_KEY',''),
                            rtc_app_id=os.getenv('VOLC_RTC_APP_ID',''),rtc_app_key='' if self.demo_model else os.getenv('VOLC_RTC_APP_KEY',''),
                            fish_key='' if self.demo_model else (os.getenv('FISH_API_KEY') or os.getenv('FISH_AUDIO_API_KEY','')))
         with self.db._db() as db:
             saved=db.execute('SELECT voice_id,provider FROM voice_defaults WHERE id=1').fetchone()
-            connection=db.execute('SELECT inference_provider,audio_transport,rtc_app_id,rtc_budget FROM connection_defaults WHERE id=1').fetchone()
+            connection=db.execute('SELECT audio_transport,rtc_app_id,rtc_budget FROM connection_defaults WHERE id=1').fetchone()
         if connection:
             self.config.update(dict(connection))
         if self.config['audio_transport']=='rtc':
             self.config['asr_provider']='local'
         if self.demo_model:
-            self.config.update(inference_provider='openai',audio_transport='local',rtc_app_id='',rtc_app_key='',ark_key='')
+            self.config.update(audio_transport='local',asr_provider='local',key='',workspace_id='',rtc_app_id='',rtc_app_key='',ark_key='')
         self.voice_id=saved['voice_id'] if saved and saved['voice_id'] in voices.BY_ID else voices.DEFAULT
         self.voice_provider=saved['provider'] if saved and not self.demo_model and saved['provider'] in voices.PROVIDERS else 'local'
-        if self.voice_provider=='local' and self.voice_id not in voices.local_voices():
-            # The installed offline model may not carry this profile; keep a voice that can actually speak.
-            self.voice_id=voices.DEFAULT
         if self.portable:
             self.config.update({k:v for k,v in self.portable.items() if k in self.config})
             self.voice_id=self.portable.get('voice_id',self.voice_id)
             self.voice_provider=self.portable.get('voice_provider',self.voice_provider)
             self._refresh_portable_devices()
+        if self.voice_provider=='local' and self.voice_id not in voices.local_voices():
+            self.voice_id=voices.DEFAULT
         if not self.portable.get('rtc_app_key') and os.getenv('VOLC_RTC_APP_ID') and self.config['rtc_app_id']!=os.getenv('VOLC_RTC_APP_ID'):
             self.config['rtc_app_key']=''
         self.active = self.serial = self.rec = self.bot = self.rtc_session = None
+        self.stopping_voice_thread = None
         self.sim = None
         self.sim_recognizer = None
         self.voice_phase = None
         self.voice_token = None
-        self.sdk_worker = self.sdk_dialogue = None
-        self.sdk_mode = 'off'
+        self.dialogue = None
         self.demo_pending = False
-        self.demo_clip = None
-        self.previews = {}
         self.disposition = None
         self.lock = threading.RLock()
         self.jobs = queue.Queue(maxsize=10)
@@ -165,7 +161,7 @@ class Service:
             raise ValueError('不支持的操作。')
         cancel_batch=self.batch if op=='unattended_stop' else None
         if cancel_batch:cancel_batch.cancel.set()
-        if op in ('sdk_demo_turn','prepare_notice_audio','voice_sample','article_try','article_file'):return handler(**args)
+        if op in ('article_demo_turn','voice_sample','article_try','article_file'):return handler(**args)
         with self.lock:
             if self.closed:
                 raise ValueError('工作台已关闭。')
@@ -173,7 +169,7 @@ class Service:
             if op in ('mark_dialed','mark_connected','consent','record_start','record_stop','bot_start','bot_stop','handoff','revoke','finish') and 'call_id' in args:
                 args=dict(args)
                 if positive(args.pop('call_id'))!=self.active:raise ValueError('当前通话已切换，请重新核对。')
-            if self.batch and op in ('settings','select_voice','start_call','consent','bot_start','mark_connected','finish','record_start'):
+            if self.batch and op in ('settings','select_voice','consent','bot_start','mark_connected','finish','record_start'):
                 raise ValueError('无人值守批次正在处理，请先停止无人值守再手动操作。')
             if self.batch and op=='bot_stop':return self.op_handoff()
             return handler(**args)
@@ -188,19 +184,20 @@ class Service:
                     phone_fresh=bool(h and h.fresh),phone_needs_review=bool(h and h.review),
                     phone_transition=bool(h and h.ending_or_waiting),phone_state_detail=h.detail if h else '',
                     phone_hangup_pending=bool(h and h.pending))
-        call['sdk_authorized']=bool(call.get('sdk_consent_at'))
+        call['article_authorized']=bool(call.get('article_consent_at'))
         with self.db._db() as db:
             binding=db.execute("""SELECT q.article_id,q.article_version,v.title AS article_title FROM daily_queue q
                 LEFT JOIN article_versions v ON v.article_id=q.article_id AND v.version=q.article_version WHERE q.id=?""",(call['queue_id'],)).fetchone()
             call.update(dict(binding))
             if call['purpose']=='notice':
-                call['notice']=public_receipt(db,call['id'])
+                receipt=db.execute('SELECT suggested_quote FROM article_receipts WHERE call_id=?',(call['id'],)).fetchone()
+                call['article']=dict(receipt) if receipt else None
         return call
 
     def _private_settings(self):
-        return {**{k:v for k,v in self.config.items() if k not in ('key','openai_key','fish_key','ark_key','rtc_app_key')},
+        return {**{k:v for k,v in self.config.items() if k not in ('key','fish_key','ark_key','rtc_app_key')},
                 'portable_path':str(self.portable_path) if self.portable_path else '',
-                'has_key':bool(self.config['key']),'has_openai_key':bool(self.config['openai_key']),
+                'has_key':bool(self.config['key']),
                 'has_ark_key':bool(self.config['ark_key']),'has_rtc_key':bool(self.config['rtc_app_key']),
                 'rtc_used':volc_rtc.usage(self.db,self.config['rtc_app_id']),
                 'voice_provider':self.voice_provider,'has_fish_key':bool(self.config['fish_key'])}
@@ -293,75 +290,30 @@ class Service:
     def op_snapshot(self):
         activity=self.op_activity()
         with self.db._db() as db:
-            calls = [dict(r) for r in db.execute('''SELECT a.id,a.contact_id,a.started_at,a.ended_at,a.outcome,
-                a.dialed_at,a.connected_at,a.converted,
-                a.recording_consent,(a.recording<>'') AS recording,(a.transcript<>'') AS has_transcript,
-                (a.analysis<>'{}') AS has_analysis,c.name,c.phone,a.purpose,n.name AS notice_name,n.played_at,n.confirmed_at,n.follow_up,q.case_ref,
-                q.article_id,q.article_version,v.title AS article_title
-                FROM calls a JOIN contacts c ON a.contact_id=c.id JOIN daily_queue q ON a.queue_id=q.id
-                LEFT JOIN notice_receipts n ON n.call_id=a.id LEFT JOIN article_versions v ON v.article_id=q.article_id AND v.version=q.article_version
-                ORDER BY a.id DESC''')]
-            products = [dict(r) for r in db.execute('''SELECT e.*, (SELECT count(*) FROM product_faq f WHERE f.product_id=e.product_id AND f.version=e.version) AS questions,
-                CASE WHEN starts>? THEN '待生效' WHEN EXISTS(SELECT 1 FROM product_editions n WHERE n.product_id=e.product_id AND n.version>e.version AND n.starts<=?) THEN '已替代'
-                WHEN e.status='停用' THEN '已停用' WHEN ends IS NOT NULL AND ends<=? THEN '已过期' ELSE '有效' END AS effective_status
-                FROM product_editions e ORDER BY product_id,version DESC''', (_now(),)*3)]
-        for product in products:
-            product['needs'] = json.loads(product.pop('needs_json'))
+            calls = archive_rows(db,self.db.historical_call_limit)
         return {**activity,
                 'unattended':{'enabled':bool(self.batch and not self.batch.cancel.is_set()),
                               'status':self.batch.status if self.batch else self.batch_status},
-                'sdk_demo_enabled':bool(self.demo_model),'sdk_demo_model':self.demo_model,
+                'article_demo_enabled':bool(self.demo_model),
                 'articles':self.articles.list(),'article_demo_remaining':len(self.article_demo_tasks),
-                'notices':self.notices.list(),'voices':voices.public_roster(),'voice_id':self.voice_id,
-                'single_auto':{'mode':self.sdk_mode, 'active':bool((self.sdk_worker or self.sdk_mode in ('notice','article')) and self.voice_phase!='handoff')},
+                'voices':voices.public_roster(),'voice_id':self.voice_id,
+                'single_auto':{'active':self.dialogue is not None and self.voice_phase!='handoff'},
                 'contacts': self.db.contacts(), 'queue': self.db.queue(),
-                'calls': calls, 'products': products, 'catalog': self.catalog.counts(),
+                'calls': calls,
                 'active': self._current() if self.active else None, 'recording': bool(self.rec),
                 'bot': bool(self.bot and self.bot.running), 'busy': bool(self.processing), 'processing': sorted(self.processing),
                 'disposition': self.disposition, 'settings': self._private_settings(), 'data_dir': str(self.folder), 'recovered': self.recovered,
                 'sim': self.sim.snapshot() if self.sim else None}
 
     def op_import_file(self, kind, path):
-        importers = {'contacts': self.db.import_file, 'products': self.catalog.import_products,
-                     'profiles': self.profiles.import_file, 'assignments': self.catalog.import_assignments}
-        if kind not in importers:
+        if kind != 'contacts':
             raise ValueError('选择有效的导入类型。')
-        path = Path(path)
+        path = local_import_path(path)
         if path.suffix.lower() not in ('.csv', '.xlsx') or not path.is_file():
             raise ValueError('请选择本机 CSV 或 XLSX 文件。')
-        result = importers[kind](path)
-        self.previews.clear()
-        if kind=='contacts':
-            message=f"已导入 {result['added']} 位客户，重复 {result['duplicate']} 条，无效 {result['invalid']} 条。"
-        elif kind=='products':
-            message=f"产品问答导入完成，新增 {result['versions']} 个版本。"
-        elif kind=='profiles':
-            message=f'已更新 {result} 位客户的初配资料。'
-        else:
-            message=f"已更新 {result['customers']} 位客户的推荐范围。"
-        self.db.log('import',message)
+        result = self.db.import_file(path)
+        self.db.log('import', f"已导入 {result['added']} 位客户，重复 {result['duplicate']} 条，无效 {result['invalid']} 条。")
         return result
-
-    def op_preview(self, contact_id, question=None):
-        cid = positive(contact_id)
-        tags, source, at, pref = self.profiles.get(cid)
-        if question is not None and (not isinstance(question, str) or not question.strip() or len(question)>1000):
-            raise ValueError('请输入简短的问题。')
-        if not question or cid not in self.previews or self.previews[cid].profile != (tags,source,at,pref):
-            if len(self.previews)>=64: self.previews.pop(next(iter(self.previews)))
-            self.previews[cid] = ProductDialogue(self.db,self.catalog,self.profiles,cid)
-            initial = self.previews[cid].initial()
-        plan = self.previews[cid].reply(question) if question else initial
-        if question:
-            self.db.log('preview','已完成一次本地问答预演。',contact_id=cid)
-        return {'profile': {'tags':tags,'source':source,'updated_at':at,'preferred':pref}, 'plan':plan}
-
-    def op_profile(self, contact_id, tags, source, preferred=''):
-        if isinstance(tags, list): tags = '|'.join(tags)
-        self.profiles.set(positive(contact_id), tags, source, preferred)
-        self.db.log('profile','已更新客户初配资料。',contact_id=contact_id)
-        self.previews.pop(contact_id, None)
-        return self.op_preview(contact_id)
 
     def op_permission(self, contact_id, permission, evidence=''):
         self.db.set_permission(positive(contact_id),permission,evidence)
@@ -370,24 +322,13 @@ class Service:
             self.op_bot_stop()
             self.op_record_stop()
             if permission=='blocked': self.disposition='declined'
-        self.previews.pop(contact_id,None)
         return True
 
     def op_search_contacts(self, keyword='', day='', permission='', status=''):
-        rows=self.db.search_contacts(keyword, day, permission, status)
-        titles={}
-        for row in rows:
-            if row.get('article_id'):
-                identity=(row['article_id'],row['article_version'])
-                if identity not in titles:titles[identity]=self.articles.get(*identity)['title']
-                row['article_title']=titles[identity]
-        return rows
-
-    def op_publish_notice(self,record):
-        return self.notices.save_version(record)
+        return self.db.search_contacts(keyword, day, permission, status)
 
     def op_article_file(self,path):
-        return extract_file(path)
+        return extract_file(local_import_path(path))
 
     def op_article_suggest(self,body):
         if not isinstance(body,str) or len(body)>60000:raise ValueError('正文过长或格式无效。')
@@ -456,43 +397,17 @@ class Service:
         return dict(text=plan['text'],kind=plan['kind'],citations=[
             {**c,'location':'第 '+str(c['paragraph'])+' 段'} for c in plan['citations']])
 
-    def op_notice_headers(self,code,version):
-        for item in self.notices.list():
-            if (item['code'],item['version'])==(code,version):
-                return [*RECIPIENT_HEADERS,*item['fields']]
-        raise ValueError('通知版本不存在。')
-
-    def op_notice_file(self,kind,path,code=None):
-        return self.notices.prepare_file(kind,path,code)
-
-    def op_notice_commit(self,token):
-        return self.notices.confirm_file(token)
-
-    def op_schedule_notice(self,contact_id,code,day,params,case_ref='',queue_id=None):
-        return self.notices.manual(positive(contact_id),code,day,case_ref,params,queue_id)
-
-    def op_preview_notice(self,queue_id,question=None):
-        return self.notices.preview(positive(queue_id),question)
-
     def op_confirm_sale(self,call_id):
-        self.db.confirm_sale(positive(call_id))
+        self.db.confirm_sale(self._editable_call(call_id))
         return True
 
     def op_review_notice(self,call_id,action,quote=''):
-        self.db.review_notice(positive(call_id),{'action':action,'quote':quote})
+        self.db.review_notice(self._editable_call(call_id),{'action':action,'quote':quote})
         return True
 
-    def op_make_queue(self):
-        added=self.db.make_queue(300)
-        self.db.log('queue',f'已生成今日名单，本次新增 {added} 位客户。')
-        return added
-
-    def op_start_call(self, queue_id, mode='manual',scope_checked=False,revision=None):
-        return self._start_call(queue_id,mode,scope_checked,revision)
-
     def _start_call(self,queue_id,mode,scope_checked,revision,expected_serial=None,expected_target=None,article_demo=False):
-        if self.demo_model and mode!='manual': raise ValueError('模拟工作台仅接受本地手动模拟，已禁止真实拨号。')
-        if mode not in ('manual','tel','adb'): raise ValueError('请选择拨号方式。')
+        if self.demo_model and not article_demo: raise ValueError('模拟工作台仅接受本地手动模拟，已禁止真实拨号。')
+        if mode not in ('manual','adb'): raise ValueError('请选择拨号方式。')
         queue_id=positive(queue_id)
         if self.active is not None: raise ValueError('已有进行中的通话，请先登记结果。')
         phone=android_phone.connected_phone(expected_serial) if mode=='adb' else None
@@ -508,17 +423,17 @@ class Service:
             initial=handset.watch.arm()
             if initial.state=='ambiguous' or (expected_target and initial.state!='ready'):raise ValueError(initial.detail)
             if initial.state!='ready':handset=None
-        if expected_target and not article_demo and self.batch.cancel.is_set():raise ValueError('无人值守已停止。')
+        cancellation = self.batch.cancel if self.batch else None
+        if cancellation is not None and cancellation.is_set():raise ValueError('无人值守已停止。')
         self.active = self.db.start_call(queue_id,scope_checked=scope_checked,revision=revision,
                     voice=(voice.id,self.voice_provider,voices.reference(voice,self.voice_provider)),
-                    inference_provider='ark' if article_demo or (expected_target and self.batch.article) else self.config['inference_provider'],
+                    inference_provider='ark',
                     audio_transport=self.config['audio_transport'],
                     expected_number=target['phone'] if phone else None,expected_target=expected_target,
-                    cancellation=self.batch.cancel if expected_target and not article_demo else None,article_demo=article_demo)
+                    cancellation=cancellation,article_demo=article_demo)
         self.serial = self.disposition = self.voice_phase = None
         call = self._current()
         try:
-            if mode=='tel': os.startfile('tel:'+call['phone'])
             if phone:
                 self.serial=phone[1]  # The OS may accept a call before ADB reports failure.
                 self.serial=android_phone.dial(phone,call['phone'])
@@ -629,45 +544,32 @@ class Service:
         if self.batch:self.batch.cancel.set();self.batch.message('坐席已停止批次，正在结束当前电话')
         return self._hangup(call_id)
 
-    def op_unattended_start(self,caller_name='',notice_scope_checked=False,record_calls=False,consent_note='',article_token=None):
+    def op_unattended_start(self,article_token,caller_name='',notice_scope_checked=False,record_calls=False,consent_note=''):
         if self.demo_model or self.active or self.batch:raise ValueError('请在空闲的正式工作台启动无人值守。')
         if not isinstance(caller_name,str) or not caller_name.strip() or len(caller_name)>60:raise ValueError('请填写实际来电单位或服务名称（最多 60 字）。')
         if type(notice_scope_checked) is not bool or type(record_calls) is not bool or not isinstance(consent_note,str) or len(consent_note)>400:
             raise ValueError('请核对批次授权设置。')
         self._refresh_portable_devices()
-        tasks=[]
-        article=self.article_runs.peek(article_token) if article_token is not None else None
-        if article and article['purpose']=='notice' and not notice_scope_checked:
+        article=self.article_runs.peek(article_token)
+        if article['purpose']=='notice' and not notice_scope_checked:
             raise ValueError('请核对本批客户的联系许可涵盖这篇通知。')
-        for r in ([] if article else self.db.queue()):
-            if r['status']!='queued' or r.get('article_id'):continue
-            rev=None
-            if r['purpose']=='notice':
-                if not notice_scope_checked:continue
-                try:rev=self.op_preview_notice(r['id'])['revision']
-                except ValueError:continue
-            elif not self.catalog.options(r['contact_id']):continue
-            tasks.append((r['id'],r['contact_id'],r['phone'],r['purpose'],rev))
-        if not article and not tasks:raise ValueError('今天没有已获许可且具有有效话术的待拨任务。')
         cfg=self.config
         if any(type(cfg[k]) is not int for k in ('input_id','output_id')):raise ValueError('请先选择这台电脑的来话与回话音频端点。')
         if record_calls and (not cfg['caller_device'] or not cfg['agent_device'] or cfg['agent_device']==cfg['caller_device']):
             raise ValueError('请先选择两条独立的录音端点。')
         if record_calls:_ffmpeg()
-        if record_calls and cfg['auto_analyze'] and (not cfg['key'] or ((article or cfg['inference_provider']=='ark') and not cfg['ark_key'])):
+        if record_calls and cfg['auto_analyze'] and (not cfg['key'] or not cfg['ark_key']):
             raise ValueError('自动转写与分析所需密钥未配置，请补齐或关闭自动分析。')
         if cfg['audio_transport']=='rtc':self._rtc_media()
         if cfg['asr_provider']=='dashscope' and not cfg['key']:raise ValueError('所选来话识别需要百炼密钥。')
         if self.voice_provider=='fish' and not cfg['fish_key']:raise ValueError('所选音色需要 Fish Audio 密钥。')
-        if article and not cfg['ark_key']:raise ValueError('文章通话需要设备设置中的方舟标准 API Key。')
-        if any(r[3]=='product' for r in tasks) and not cfg['ark_key' if cfg['inference_provider']=='ark' else 'openai_key']:
-            raise ValueError('产品任务需要所选文字模型的 API Key。')
+        if not cfg['ark_key']:raise ValueError('文章通话需要设备设置中的方舟标准 API Key。')
         phone=android_phone.connected_phone()
         from guided_voice import _rate,_sound
         sd=_sound();_rate(sd,cfg['input_id'],'input');_rate(sd,cfg['output_id'],'output')
         if self.portable_path and caller_name.strip()!=cfg['caller_name']:self.op_settings(caller_name=caller_name.strip())
-        if article:tasks=self.article_runs.activate(article_token)
-        b=auto_calls.Batch(self,tasks,phone,caller_name.strip(),record_calls,consent_note.strip(),article=bool(article))
+        tasks=self.article_runs.activate(article_token)
+        b=auto_calls.Batch(self,tasks,phone,caller_name.strip(),record_calls,consent_note.strip())
         self.batch=b
         threading.Thread(target=b.run,daemon=True).start()
         return {'count':len(tasks)}
@@ -702,16 +604,16 @@ class Service:
         self.db.mark_call(self._current()['id'],connected=True)
         return True
 
-    def op_consent(self,sdk_authorized=False,fish_authorized=False,sdk_provider='openai',rtc_authorized=False,ark_analysis_authorized=False):
-        return self._grant_consent(sdk_authorized,fish_authorized,sdk_provider,rtc_authorized,ark_analysis_authorized)
+    def op_consent(self,article_authorized=False,fish_authorized=False,rtc_authorized=False,ark_analysis_authorized=False):
+        return self._grant_consent(article_authorized,fish_authorized,rtc_authorized,ark_analysis_authorized)
 
-    def _grant_consent(self,sdk_authorized,fish_authorized,sdk_provider,rtc_authorized,ark_analysis_authorized,verbal=None):
+    def _grant_consent(self,article_authorized,fish_authorized,rtc_authorized,ark_analysis_authorized,verbal=None):
         self._check_phone_live()
         if self.handset and self.handset.state=='dialing':raise ValueError('请等待手机接通。')
         call=self._current()
-        if not all(type(v) is bool for v in (sdk_authorized,fish_authorized,rtc_authorized,ark_analysis_authorized)):raise ValueError('请明确确认本次授权。')
-        self.db.set_recording_consent(call['id'],sdk_authorized=sdk_authorized,fish_authorized=fish_authorized,
-                                      sdk_provider=sdk_provider,rtc_authorized=rtc_authorized,ark_analysis_authorized=ark_analysis_authorized,verbal=verbal)
+        if not all(type(v) is bool for v in (article_authorized,fish_authorized,rtc_authorized,ark_analysis_authorized)):raise ValueError('请明确确认本次授权。')
+        self.db.set_recording_consent(call['id'],article_authorized=article_authorized,fish_authorized=fish_authorized,
+                                      rtc_authorized=rtc_authorized,ark_analysis_authorized=ark_analysis_authorized,verbal=verbal)
         if verbal:
             self.db.log('permission','本机已取得本通明确口头同意。',call['id'],call['contact_id'])
             return True
@@ -721,24 +623,28 @@ class Service:
             self.db.log('permission','坐席已登记本通使用火山 RTC 传输双方语音的授权。',call['id'],call['contact_id'])
         if fish_authorized and call['voice_provider']=='fish' and not call['fish_consent_at']:
             self.db.log('permission','坐席已登记本通播报文字交由 Fish Audio 合成的授权。',call['id'],call['contact_id'])
-        if sdk_authorized and not call['sdk_authorized']:
-            name='火山方舟 DeepSeek-V4.1-Flash' if sdk_provider=='ark' else 'OpenAI'
+        if article_authorized and not call['article_authorized']:
+            name='火山方舟 DeepSeek-V4.1-Flash'
             if self.demo_model=='fixture':name='离线模拟模型'
-            self.db.log('permission',f'坐席已登记本通必要问句与目录信息交由 {name} 处理的授权。',call['id'],call['contact_id'])
+            self.db.log('permission',f'坐席已登记本通必要问句与文章段落交由 {name} 处理的授权。',call['id'],call['contact_id'])
         if not call['recording_consent']:
             self.db.log('permission','坐席已登记本通 AI、录音及云处理同意。',call['id'],call['contact_id'])
         return True
 
     def op_revoke(self):
-        call=self._current(); self.op_bot_stop()
-        if self.batch:self.batch.end_reason='客户撤回本通同意。'
-        saved=call['recording']
+        return self._revoke_call(self._current())
+
+    def _revoke_call(self,call):
+        active=self.active==call['id']
         try:
-            if self.rec: saved=self.op_record_stop()
+            if active:
+                if self.batch:self.batch.end_reason='客户撤回本通同意。'
+                try:self.op_bot_stop()
+                finally:self.op_record_stop()
         finally:
-            self.db.revoke_recording_consent(call['id'])
+            self.db.revoke_recording_consent(call['id'],include_ended=not active,queue_unlink=True)
             self.db.log('permission','本次处理授权已撤回。',call['id'],call['contact_id'])
-            if saved: self._wav(saved,must_exist=False).unlink(missing_ok=True)
+            self._unlink_pending(call['id'])
         return True
 
     def op_record_start(self):
@@ -757,7 +663,12 @@ class Service:
     def op_record_stop(self):
         if not self.rec: return None
         rec,self.rec=self.rec,None
-        path=rec.stop(); self.db.attach_recording(self.active,path)
+        try:path=rec.stop()
+        except RecordingPublishError as exc:
+            # The WAV has passed validation. Keep it reachable for playback,
+            # explicit deletion and any subsequent withdrawal of consent.
+            path=exc.path
+        self.db.attach_recording(self.active,path)
         self.db.log('recording','录音已结束并保存。',self.active,self._current()['contact_id'])
         return str(path)
 
@@ -768,81 +679,53 @@ class Service:
         if volc_rtc.usage(self.db,app_id)+2>self.config['rtc_budget']:raise ValueError('本机的 RTC 免费分钟预算不足。')
         return media
 
-    def op_bot_start(self,mode='rules'):
+    def op_bot_start(self,mode='article'):
+        if self.stopping_voice_thread and self.stopping_voice_thread.is_alive():
+            raise ValueError('上一次 AI 会话正在释放音频设备，请稍后再试。')
+        self.stopping_voice_thread=None
         self._check_phone_live()
         self._refresh_portable_devices()
         call=self._current(); cid=call['contact_id']; ident=call['id']
         notice=call['purpose']=='notice'
-        article=bool(call.get('article_id'))
-        if mode not in ('rules','sdk','notice','article') or article!=(mode=='article') or (not article and notice!=(mode=='notice')):
-            raise ValueError('通话模式与本次任务用途不符。')
+        if mode!='article' or not call.get('article_id'):
+            raise ValueError('请选择文章通话。')
         confirmed=call['seat_confirmed_connection_at'] or call['phone_connected_at']
-        if notice and not confirmed:raise ValueError('请先确认本次通知电话已接通。')
-        if self.demo_model and mode=='rules':raise ValueError('模拟窗口请使用单通自动。')
-        if mode in ('sdk','article') and (not confirmed or not call['sdk_authorized']):
-            raise ValueError('请先确认本次已经接通，并登记本通 SDK 云处理授权。')
+        if not confirmed or not call['article_authorized']:
+            raise ValueError('请先确认接通，并登记本通文章问答授权。')
         if not self.db.can_stream(ident,cid): raise ValueError('请先核对营销许可并登记本次 AI 与云处理同意。')
         rtc=None
         if call['audio_transport']=='rtc':
-            if self.demo_model or not call['rtc_consent_at'] or not confirmed:
+            if self.demo_model or not call['rtc_consent_at']:
                 raise ValueError('请确认电话接通，并取得本通将双方语音交由火山 RTC 实时传输的授权。')
             rtc=self._rtc_media()
         if call['voice_provider']=='fish':
             if not call['fish_consent_at']:raise ValueError('请先登记本通使用 Fish Audio 合成播报文字的授权。')
             if not self.config['fish_key']:raise ValueError('请在设备设置中填写 Fish Audio API Key。')
-        if (self.bot and self.bot.running) or self.sdk_dialogue: raise ValueError('当前 AI 已启动。')
-        if not notice and not article and not self.catalog.options(cid): raise ValueError('没有已生效、适用于本客户的产品答复，请核实资料。')
+        if self.dialogue or (self.bot and self.bot.running):raise ValueError('当前 AI 已启动。')
         token=object()
-        if article:
+        with self.db._db() as db:
+            row=db.execute('SELECT params_json,article_basis FROM daily_queue WHERE id=?',(call['queue_id'],)).fetchone()
+        def permitted():
+            if self.active!=ident or self.voice_token is not token:return False
             with self.db._db() as db:
-                row=db.execute('SELECT params_json,article_basis FROM daily_queue WHERE id=?',(call['queue_id'],)).fetchone()
-            def permitted():
-                if self.active!=ident or self.voice_token is not token:return False
-                with self.db._db() as db:
-                    auth=db.execute("""SELECT 1 FROM calls WHERE id=? AND outcome='active' AND phone_ended_at IS NULL
-                        AND recording_consent=1 AND sdk_consent_at IS NOT NULL""",(ident,)).fetchone()
-                    return bool(auth and current_task(db,call['queue_id'],row['article_basis']))
-            lookup=None if self.demo_model=='fixture' else create_lookup(self.config['ark_key'])
-            dialogue=ArticleDialogue(self.articles.get(call['article_id'],call['article_version']),json.loads(row['params_json']),
-                    customer_name=call['name'],is_current=permitted,lookup=lookup,
-                    record=lambda event,plan:self.article_runs.record(ident,event,plan))
-            self.voice_token=token
-            self.sdk_dialogue=dialogue;self.sdk_mode='article'
-            if self.demo_model:
-                try:
-                    plan=dialogue.initial()
-                    if not dialogue.authorize(plan,'preview'):raise ValueError('文章或授权已变化。')
-                except Exception:
-                    self.op_bot_stop()
-                    raise
-                self.voice_phase='listening'
-                return dict(mode='article',phase='listening',plan=plan)
-        else:
-            dialogue=NoticeDialogue(self.db,call) if notice else ProductDialogue(self.db,self.catalog,self.profiles,cid,ident)
-        if notice and not article:
-            self.sdk_dialogue=dialogue;self.sdk_mode='notice'
-            if self.demo_model:
-                self.voice_token=token
+                auth=db.execute("""SELECT 1 FROM calls WHERE id=? AND outcome='active' AND phone_ended_at IS NULL
+                    AND recording_consent=1 AND article_consent_at IS NOT NULL""",(ident,)).fetchone()
+                return bool(auth and current_task(db,call['queue_id'],row['article_basis']))
+        lookup=None if self.demo_model=='fixture' else create_lookup(self.config['ark_key'])
+        dialogue=ArticleDialogue(self.articles.get(call['article_id'],call['article_version']),json.loads(row['params_json']),
+                customer_name=call['name'],is_current=permitted,lookup=lookup,
+                record=lambda event,plan:self.article_runs.record(ident,event,plan))
+        self.voice_token=token
+        self.dialogue=dialogue
+        if self.demo_model:
+            try:
                 plan=dialogue.initial()
-                if not dialogue.authorize(plan,'preview'):
-                    self.op_bot_stop();raise ValueError('通知或授权已失效。')
-                self.voice_phase='listening'
-                return {'mode':'notice','phase':'listening','plan':plan}
-        if mode=='sdk':
-            provider=call['inference_provider']
-            self.sdk_worker=AgentWorker(self.demo_model or 'live',self.config['ark_key' if provider=='ark' else 'openai_key'],provider)
-            dialogue=SdkDialogue(self.db,self.catalog,self.profiles,cid,ident,self.sdk_worker)
-            self.sdk_dialogue=dialogue
-            self.sdk_mode='sdk' if not self.demo_model else ('live-demo' if self.demo_model=='live' else 'fixture')
-            if self.demo_model:
-                self.voice_token=token
-                try:
-                    plan=dialogue.initial()
-                    if not dialogue.still_current(plan) or not self.sdk_receipts.add(ident,self.sdk_mode,plan):raise ValueError('资料或授权已失效。')
-                except Exception:
-                    self.op_bot_stop();raise
-                self.voice_phase='listening';self.db.log('voice','SDK 单通文本演示已开启，已准备审核开场。',ident,cid)
-                return {'mode':self.sdk_mode,'phase':self.voice_phase,'plan':plan}
+                if not dialogue.authorize(plan,'preview'):raise ValueError('文章或授权已变化。')
+            except Exception:
+                self.op_bot_stop()
+                raise
+            self.voice_phase='listening'
+            return dict(mode='article',phase='listening',plan=plan)
         def phase_change(key):
             with self.lock:
                 if self.active!=ident or self.voice_token is not token: return
@@ -854,17 +737,34 @@ class Service:
         def handoff(reason):
             with self.lock:
                 if self.active!=ident or self.voice_token is not token: return
-                if article and self.batch and not self.batch.end_reason:self.batch.keep_line=True
-                self._end_sdk()
+                if self.batch and not self.batch.end_reason:self.batch.keep_line=True
+                self._end_dialogue()
                 self.voice_phase='handoff'
                 self.db.log('handoff','AI 会话已停止，请人工接手。',ident,cid)
                 self.notify('handoff',reason)
         def declined():
             with self.lock:
-                if self.active==ident and self.voice_token is token:
-                    self.db.set_permission(cid,'blocked','当次通话明确要求停止后续营销')
+                self.db.set_permission(cid,'blocked','当次通话明确要求停止后续营销')
+                if self.active==ident:
                     if self.batch:self.batch.end_reason='客户要求停止后续联系。'
-                    self.disposition='declined';self.notify('changed','已记录拒绝后续营销，请核对并结束通话。')
+                    self.disposition='declined'
+                self.notify('changed','已记录拒绝后续营销。')
+        def disconnected():
+            if watched:return watched.state=='disconnected' or watched.transition
+            with self.lock:
+                return self.active!=ident and bool(self.db.get_call(ident)['ended_at'])
+        def captured_request(text):
+            phrase=_utterance(text)
+            opt_out=_decline_kind(phrase)=='opt_out'
+            withdraw=_explicit_withdrawal(phrase)
+            if not (opt_out or withdraw):return False
+            with self.lock:
+                if not disconnected() and (self.active!=ident or self.voice_token is not token):return False
+                if opt_out:declined()
+                if withdraw:
+                    self._revoke_call(self.db.get_call(ident))
+                    self.notify('changed','客户撤回处理同意，已停止采集。')
+            return True
         def reply(text):
             result=dialogue.reply(text)
             with self.lock:
@@ -884,18 +784,12 @@ class Service:
         def status(message):
             with self.lock:
                 if self.active==ident and self.voice_token is token:self.notify('status',message)
-        def authorize(plan):
-            if not dialogue.authorize(plan):return False
-            return mode!='sdk' or self.sdk_receipts.add(ident,'ark' if call['inference_provider']=='ark' else 'sdk',plan)
         def notice_played(plan):
             with self.lock:
                 if self.active!=ident or self.voice_token is not token:return
                 if self.batch and plan.get('kind') in ('ack','stop'):
                     self.batch.end_reason='客户已给出收悉原话，待复核。' if plan['kind']=='ack' else '客户要求结束本通。'
-                if article:
-                    dialogue.completed(plan)
-                elif notice and dialogue.completed(plan):
-                    self.notify('changed','通知正文已完整播报，等待客户确认。')
+                dialogue.completed(plan)
         def render_voice(plan,rate):
             with self.lock:
                 if self.active!=ident or self.voice_token is not token or not dialogue.still_current(plan):
@@ -914,16 +808,17 @@ class Service:
 
         bot=GuidedAgent(self.config['input_id'],self.config['output_id'],status,key=self.config['key'],
                         workspace_id=self.config['workspace_id'],get_initial=dialogue.initial,get_reply=reply,
-                        can_process=can_process,authorize=authorize,still_current=dialogue.still_current,
+                        can_process=can_process,authorize=dialogue.authorize,still_current=dialogue.still_current,
                         on_decline=declined,on_handoff=handoff,on_phase=phase_change,
-                        on_played=notice_played if notice or article or self.batch else None,render_voice=render_voice,
-                        on_interrupted=dialogue.interrupted if article else None,
-                        asr_provider=self.config['asr_provider'],rtc=rtc)
+                        on_played=notice_played,render_voice=render_voice,
+                        on_interrupted=dialogue.interrupted,
+                        asr_provider=self.config['asr_provider'],rtc=rtc,
+                        on_captured_request=captured_request,disconnected=disconnected)
         self.voice_token=token;self.rtc_session=rtc
         try: bot.start()
         except Exception:
             self.voice_token=self.rtc_session=None
-            self._end_sdk()
+            self._end_dialogue()
             self.db.log('error','AI 会话未能启动，请核对设备与配置。',ident,cid)
             raise
         self.bot=bot
@@ -931,12 +826,10 @@ class Service:
         self.db.log('voice','AI 会话已启动，正在准备开场。',ident,cid)
         return True
 
-    def _end_sdk(self):
-        self.demo_clip=None
-        if isinstance(self.sdk_dialogue,ArticleDialogue):self.sdk_dialogue.interrupted()
-        worker,self.sdk_worker=self.sdk_worker,None
-        self.sdk_mode='off';self.sdk_dialogue=None
-        if worker:worker.stop()
+    def _end_dialogue(self):
+        if self.dialogue:
+            self.dialogue.interrupted()
+            self.dialogue = None
 
     def op_handoff(self):
         if self.batch:
@@ -947,71 +840,37 @@ class Service:
         self.notify('handoff','请接管原通话。独立电话会商需另一路服务。')
         return True
 
-    def _audition_dialogue(self,call_id):
-        if (not self.demo_model or self.closed or self.active!=call_id or self.sdk_mode!='notice'
-                or not isinstance(self.sdk_dialogue,NoticeDialogue) or not self.sdk_dialogue.can_process()):
-            raise ValueError('请在已接通并授权的模拟通知中试听。')
-        return self.sdk_dialogue
-
-    def op_prepare_notice_audio(self,call_id):
+    def op_article_demo_turn(self,call_id,text):
         with self.lock:
-            dialogue=self._audition_dialogue(positive(call_id))
-            plan=dialogue.initial()
-            self.demo_clip=None
-            ident=self._current()['voice_id']
-        rate=16000
-        pcm=voices.synthesize(plan['text'],rate,ident,'local')
-        with self.lock:
-            if self._audition_dialogue(call_id) is not dialogue or not dialogue.still_current(plan):
-                raise ValueError('通知内容或授权已变化，试听已取消。')
-            token=uuid.uuid4().hex
-            self.demo_clip=dict(token=token,call_id=call_id,duration=len(pcm)/(2*rate),started=None)
-            return dict(token=token,rate=rate,pcm=base64.b64encode(pcm).decode('ascii'))
-
-    def op_notice_audio_event(self,call_id,token,event):
-        clip=self.demo_clip
-        if not clip or clip['token']!=token or clip['call_id']!=call_id:
-            if event in ('check','cancel'):return False
-            raise ValueError('本次试听已结束。')
-        if event=='cancel':
-            self.demo_clip=None;self.voice_phase='listening';self.notify('activity','本机试听已停止。');return True
-        dialogue=self._audition_dialogue(call_id)
-        if event=='check':return True
-        if event=='start' and clip['started'] is None:
-            clip['started']=time.monotonic();self.voice_phase='speaking';self.notify('activity','本机正在试听预约通知。');return True
-        if event=='finish' and clip['started'] is not None and time.monotonic()-clip['started']+.05>=clip['duration']:
-            if not dialogue.audition_completed():raise ValueError('通知已变化，请重新试听。')
-            self.demo_clip=None;self.voice_phase='listening';self.notify('changed','本机试听完成，等待模拟客户答复。');return True
-        raise ValueError('试听状态与本次播放进度不符。')
-
-    def op_sdk_demo_turn(self,text):
-        with self.lock:
-            if not self.demo_model or not self.sdk_dialogue or self.demo_pending:raise ValueError('请在模拟工作台先开启单通自动，并等待上一轮完成。')
+            if self.closed or positive(call_id)!=self.active or not self.demo_model or not self.dialogue or self.demo_pending:raise ValueError('请在模拟工作台先开始文章对话，并等待上一轮完成。')
             if not isinstance(text,str) or not text.strip() or len(text)>500:raise ValueError('请填写简短的虚构客户问题。')
-            self.demo_clip=None
-            dialogue=self.sdk_dialogue; ident=self._current()['id'];mode=self.sdk_mode
-            self.demo_pending=True;self.voice_phase='thinking';self.notify('activity','正在核对本轮通知问题。' if mode=='notice' else '正在运行 SDK 模型工具。')
+            dialogue=self.dialogue; ident=call_id
+            self.demo_pending=True;self.voice_phase='thinking';self.notify('activity','正在核对文章原文。')
         try:
             plan=dialogue.reply(text)
             with self.lock:
-                if dialogue is not self.sdk_dialogue or not dialogue.can_process():raise ValueError('单通自动已停止。')
+                if dialogue is not self.dialogue or not dialogue.still_current(plan):
+                    raise ValueError('文章对话已停止或本通依据已变化。')
+                contact_id=self._current()['contact_id']
+                if not plan.get('withdraw'):
+                    if not dialogue.authorize(plan,'preview'):
+                        raise ValueError('本通授权已结束。')
+                    self.db.log('voice','已记录本轮文本演示结果。',ident,contact_id)
+                if plan.get('declined'):
+                    self.db.set_permission(contact_id,'blocked','模拟客户要求停止联系')
+                    self.disposition='declined'
                 if plan.get('withdraw'):
-                    self.op_revoke();self.voice_phase='handoff'
-                elif not dialogue.still_current(plan):
-                    raise ValueError('目录或授权已变更，请重新核实。')
+                    self.op_revoke()
+                    self.voice_phase='handoff'
+                elif plan.get('end'):
+                    self.op_handoff()
                 else:
-                    ok=dialogue.authorize(plan,'preview') if mode in ('notice','article') else self.sdk_receipts.add(ident,mode,plan)
-                    if not ok:raise ValueError('本通授权已结束。')
-                    self.db.log('voice','已记录本轮文本演示结果。',ident,self._current()['contact_id'])
-                    if plan.get('declined'):
-                        self.db.set_permission(self._current()['contact_id'],'blocked','模拟客户要求停止联系');self.disposition='declined'
-                    if plan.get('end'):self.op_handoff()
-                    else:self.voice_phase='listening'
+                    self.voice_phase='listening'
                 self.notify('changed','本轮文本演示已结束。')
-                return {'mode':mode,'phase':self.voice_phase,'plan':plan}
+                return {'mode':'article','phase':self.voice_phase,'plan':plan}
         except Exception:
             with self.lock:
-                if self.sdk_dialogue is dialogue:self.op_handoff()
+                if self.dialogue is dialogue:self.op_handoff()
             raise
         finally:
             with self.lock:self.demo_pending=False
@@ -1020,8 +879,17 @@ class Service:
         self.rtc_session=None
         self.voice_token=self.voice_phase=None
         bot,self.bot=self.bot,None
-        if bot:bot.stop()
-        self._end_sdk()
+        try:
+            if bot:
+                worker=bot.thread
+                self.stopping_voice_thread=worker
+                bot.stop()
+                # A callback can stop its own session. Other callbacks can be
+                # waiting for the service lock held by this RPC.
+                if worker and worker is not threading.current_thread():
+                    worker.join(timeout=.25)
+        finally:
+            self._end_dialogue()
         if bot:
             self.db.log('voice','已停止本通 AI。',self.active)
         return True
@@ -1045,10 +913,19 @@ class Service:
         outcome=self.disposition or outcome
         answered=self.db.check_result(call,outcome,converted,connected)
         self.db.check_notice_result(call,notice_result,answered)
-        self.op_bot_stop(); self.op_record_stop();self.db.finish_call(ident,outcome,converted,connected,notice_result)
+        self.op_bot_stop()
+        recording_error=None
+        try:
+            self.op_record_stop()
+        except Exception as exc:
+            recording_error=safe_error(exc)
+        self.db.finish_call(ident,outcome,converted,connected,notice_result)
         if h:h.stop.set()
         self.handset=None
         self.active=self.serial=self.disposition=None
+        if recording_error:
+            self.db.log('error','通话已保存，录音保存失败。',ident,call['contact_id'])
+            self.notify('error','通话已保存，录音保存失败。'+recording_error)
         call=self.db.get_call(ident)
         if (self.config['auto_analyze'] if auto_analyze is None else auto_analyze) and call['recording'] and not post_consent_error(call,'both'):
             try: self.op_process(ident,'both')
@@ -1057,34 +934,36 @@ class Service:
 
     def op_call_detail(self,call_id):
         ident=positive(call_id)
+        call=self.db.get_call(ident)
         with self.db._db() as db:
             article=self.article_runs.detail(db,ident)
-            notice=None if article else public_receipt(db,ident)
-            turns=[dict(r) for r in db.execute('SELECT * FROM notice_turns WHERE call_id=? ORDER BY id',(ident,))] if notice else []
-        return {'call':self.db.get_call(ident),'audit':self.catalog.history(ident),'sdk_turns':self.sdk_receipts.for_call(ident),'notice':notice,'notice_turns':turns,'article':article}
+            pending=bool(db.execute('SELECT 1 FROM pending_recording_deletions WHERE call_id=?',(ident,)).fetchone())
+            history=read_history(db,ident) if call['historical'] and not article else {}
+        return {'call':call,'article':article,'pending_media_delete':pending,**history}
 
-    def op_product_detail(self, product_id, version):
-        if not isinstance(product_id,str) or not product_id.strip():
-            raise ValueError('请选择产品编号。')
-        identity=(product_id,positive(version))
-        with self.db._db() as db:
-            row=db.execute('SELECT * FROM product_editions WHERE product_id=? AND version=?',identity).fetchone()
-            if row is None:
-                raise ValueError('该产品版本不存在。')
-            product=dict(row)
-            product['needs']=json.loads(product.pop('needs_json'))
-            faqs=[dict(r) for r in db.execute("SELECT topic,answer,source FROM product_faq WHERE product_id=? AND version=? ORDER BY (topic='推荐介绍') DESC,topic",identity)]
-        return {'product':product,'faqs':faqs}
+    def _editable_call(self,call_id):
+        ident=positive(call_id)
+        if ident<=self.db.historical_call_limit:
+            raise ValueError('历史通话仅供查看。')
+        return ident
 
     def op_playback(self,call_id):
         return str(self._wav(self.db.get_call(positive(call_id))['recording']))
 
     def op_delete_media(self,call_id):
-        ident=positive(call_id)
+        ident=self._editable_call(call_id)
         if ident==self.active or ident in self.processing: raise ValueError('通话或分析进行中。')
         saved=self.db.get_call(ident)['recording']
-        if saved: self._wav(saved,must_exist=False).unlink(missing_ok=True)
-        self.db.delete_call_data(ident);return True
+        if saved:self._wav(saved,must_exist=False)
+        self.db.delete_call_data(ident,queue_unlink=True)
+        self._unlink_pending(ident)
+        return True
+
+    def _unlink_pending(self,ident):
+        with self.db._db(write=True) as db:
+            for row in db.execute('SELECT path FROM pending_recording_deletions WHERE call_id=?',(ident,)):
+                self._wav(row['path'],must_exist=False).unlink(missing_ok=True)
+            db.execute('DELETE FROM pending_recording_deletions WHERE call_id=?',(ident,))
 
     # ---- simulated call (no phone line) -------------------------------
     def _sim_guard(self):
@@ -1195,17 +1074,17 @@ class Service:
             elif k=='auto_analyze':
                 if type(v) is not bool: raise ValueError('自动处理开关无效。')
             elif not isinstance(v,str): raise ValueError('设置值无效。')
-        preferences=('inference_provider','audio_transport','rtc_app_id','rtc_budget')
+        preferences=('audio_transport','rtc_app_id','rtc_budget')
         new={**self.config,**values}
         if self.active and self._current()['automated_consent_quote'] and new['asr_provider']!=self.config['asr_provider']:
             raise ValueError('本次自动授权已固定语音识别服务。')
-        if new['inference_provider'] not in ('openai','ark') or new['audio_transport'] not in ('local','rtc'):
-            raise ValueError('请选择有效的文字模型和实时音频通道。')
+        if new['audio_transport'] not in ('local','rtc'):
+            raise ValueError('请选择有效的实时音频通道。')
         app_id=new['rtc_app_id']
         if app_id and (len(app_id)!=24 or not app_id.isascii() or not app_id.isalnum()):raise ValueError('RTC AppID 应为控制台提供的 24 位标识。')
         if self.active and any(new[k]!=self.config[k] for k in preferences):
             raise ValueError('本通已固定模型和音频通道，请结束通话后切换。')
-        if self.demo_model and (new['audio_transport']!='local' or new['inference_provider']!='openai'):
+        if self.demo_model and (new['audio_transport']!='local' or new['asr_provider']!='local' or provider!='local' or new['key']):
             raise ValueError('模拟工作台使用本机通道。')
         for k in ('fish_key','ark_key','rtc_app_key'):
             if k in values and (self.demo_model or any(ch.isspace() for ch in values[k])):
@@ -1228,28 +1107,26 @@ class Service:
             self._save_portable(new,values,self.voice_id,provider)
             self.voice_provider=provider
         elif provider!=self.voice_provider or changed:
-            self._set_voice(self.voice_id,provider,tuple(new[k] for k in preferences) if changed else None)
+            self._set_voice(self.voice_id,provider,('ark', *(new[k] for k in preferences)) if changed else None)
         self.config.update(values);return self._private_settings()
 
     def op_process(self,call_id,kind):
-        ident=positive(call_id);call=self.db.get_call(ident)
+        ident=self._editable_call(call_id);call=self.db.get_call(ident)
         if kind not in ('asr','facts','both'):raise ValueError('请选择处理方式。')
         reason=post_consent_error(call,kind)
         if reason:raise ValueError(reason)
         if kind in ('asr','both') and not self.config['key']:raise ValueError('录音转写需要北京百炼密钥。')
-        ark=call['inference_provider']=='ark'
-        if kind in ('facts','both'):
-            if not self.config['ark_key' if ark else 'key']:raise ValueError('请配置本通文字分析服务的密钥。')
+        if kind in ('facts','both') and not self.config['ark_key']:raise ValueError('请配置方舟标准 API Key。')
         if kind in ('asr','both'): self._wav(call['recording'])
         if kind=='facts' and not call['transcript']:raise ValueError('请先完成转写。')
         if ident in self.processing: raise ValueError('本通记录正在处理。')
         if self.jobs.full():raise ValueError('云端处理队列已满，请稍后重试。')
         self.processing.add(ident)
         self.db.log('analysis','通话资料已加入云处理队列。',ident,call['contact_id'])
-        self.jobs.put_nowait((ident,kind,self.config['key'],self.config['workspace_id'],self.config['ark_key'] if ark else None));return True
+        self.jobs.put_nowait((ident,kind,self.config['key'],self.config['workspace_id'],self.config['ark_key']));return True
 
     def _work(self):
-        while True:
+        while not self.closed or not self.jobs.empty():
             job=self.jobs.get()
             if job is None: return
             ident,kind,key,space,ark_key=job
@@ -1258,18 +1135,22 @@ class Service:
                 reason=post_consent_error(call,kind)
                 if reason:raise ValueError(reason)
                 if kind in ('asr','both'):
-                    text=transcribe(self._wav(call['recording']),key,space);self.db.save_transcript(ident,text)
+                    text=transcribe(self._wav(call['recording']),key,space)
+                    with self.lock:
+                        reason=post_consent_error(self.db.get_call(ident),'asr')
+                        if reason:raise ValueError(reason)
+                        self.db.save_transcript(ident,text)
                     self.db.log('analysis','录音转写已保存。',ident,call['contact_id'])
                 if kind in ('facts','both'):
                     call=self.db.get_call(ident)
                     reason=post_consent_error(call,'facts')
                     if reason:raise ValueError(reason)
                     text=call['transcript']
-                    if call['inference_provider']=='ark':
-                        facts=analyze(text,ark_key,purpose=call['purpose'],provider='ark')
-                    else:
-                        facts=analyze(text,key,space,purpose=call['purpose'])
-                    self.db.save_analysis(ident,facts)
+                    facts=analyze(text,ark_key,purpose=call['purpose'])
+                    with self.lock:
+                        reason=post_consent_error(self.db.get_call(ident),'facts')
+                        if reason:raise ValueError(reason)
+                        self.db.save_analysis(ident,facts)
                 if kind in ('facts','both'): self.db.log('analysis','关键信息与引文已保存。',ident,call['contact_id'])
                 message=f'第 {ident} 通的处理结果已保存。'
             except Exception as exc:
@@ -1283,15 +1164,18 @@ class Service:
     def op_shutdown(self,force=False):
         if self.processing and not force:raise ValueError('请等待云端处理结束。')
         if self.active and not force:raise ValueError('请先结束并保存当前通话。')
-        if self.batch:self.op_unattended_stop()
-        self.op_bot_stop()
-        self.sim=None
-        if self.active:
-            if self.handset:self.handset.stop.set()
-            try:self.op_record_stop()
-            finally:self.db.finish_call(self.active,self.disposition or 'interrupted');self.active=None
-        self.closed=True
-        if not self.jobs.full():self.jobs.put_nowait(None)
+        try:
+            with ExitStack() as cleanup:
+                if self.active:
+                    cleanup.callback(self.db.finish_call,self.active,self.disposition or 'interrupted')
+                    cleanup.callback(self.op_record_stop)
+                    if self.handset:cleanup.callback(self.handset.stop.set)
+                cleanup.callback(self.op_bot_stop)
+                if self.batch:self.op_unattended_stop()
+        finally:
+            self.sim=self.active=self.serial=self.handset=None
+            self.closed=True
+            if not self.jobs.full():self.jobs.put_nowait(None)
         return True
 
 
@@ -1301,12 +1185,21 @@ def safe_error(exc):
     return '操作未完成。请检查文件、设备及其访问权限。'
 
 
+def report_error(exc):
+    # Include call frames, keeping exception messages (which may carry customer
+    # input or upstream credentials) out of diagnostic output.
+    print('Traceback (most recent call last):',file=sys.stderr)
+    traceback.print_tb(exc.__traceback__,file=sys.stderr)
+    print(type(exc).__name__,file=sys.stderr,flush=True)
+
+
 def main():
-    import contextlib
     # On Windows, first loading the native audio runtimes from a background thread
     # can wait on the CRT stdin lock while the command loop blocks in readline.
-    import numpy
-    import sherpa_onnx
+    for module in ('numpy','sherpa_onnx'):
+        try:__import__(module)
+        except ModuleNotFoundError as exc:
+            if exc.name!=module:raise
     # Some desktop/PyInstaller hosts select a legacy console encoding for pipes.
     for stream in (sys.stdin,sys.stdout):
         if hasattr(stream,'reconfigure'):stream.reconfigure(encoding='utf-8')
@@ -1314,7 +1207,11 @@ def main():
     def send(payload):
         with output_lock:
             sys.stdout.write(json.dumps(payload,ensure_ascii=False,allow_nan=False)+'\n');sys.stdout.flush()
-    def event(name,message):send({'event':name,'message':message})
+    def event(name,message):
+        payload={'event':name,'message':message}
+        if name=='handoff':
+            payload['call_id']=svc.active
+        send(payload)
     folder=data_dir()
     # Resolve the workspace before choosing the sidecar's private working directory.
     model_path=voices.model_dir().resolve()
@@ -1330,6 +1227,7 @@ def main():
                     result=svc.call(req['op'],req.get('args',{}))
                     send({'id':req['id'],'ok':True,'result':result})
                 except Exception as exc:
+                    report_error(exc)
                     send({'id':req.get('id'),'ok':False,'error':safe_error(exc)})
                 finally: slot.release()
             try:
@@ -1342,19 +1240,23 @@ def main():
                             if media and media.session_id==request.get('sessionId'):
                                 media.accept(request.get('message',{}))
                             continue
-                        if request.get('op') in ('voice_sample','article_file','article_try') or (request.get('op') in ('sdk_demo_turn','prepare_notice_audio') and svc.demo_model):
+                        if request.get('op') in ('voice_sample','article_file','article_try') or (request.get('op')=='article_demo_turn' and svc.demo_model):
                             slot=sample_slots if request.get('op')=='voice_sample' else turn_slot
                             if not slot.acquire(blocking=False):raise ValueError('请等待上一次语音或文字处理完成。')
                             threading.Thread(target=run_turn,args=(request,slot),daemon=True).start()
                             continue
                         result=svc.call(request.get('op'),request.get('args',{}))
                         send({'id':ident,'ok':True,'result':result})
-                    except Exception as exc:send({'id':ident,'ok':False,'error':safe_error(exc)})
+                    except Exception as exc:
+                        report_error(exc)
+                        send({'id':ident,'ok':False,'error':safe_error(exc)})
                     if svc.closed:break
             finally:
                 if not svc.closed:
-                    with contextlib.suppress(Exception): svc.call('shutdown',{'force':True})
+                    try:svc.call('shutdown',{'force':True})
+                    except Exception as exc:report_error(exc)
     except (ValueError,RuntimeError,OSError) as exc:
+        report_error(exc)
         send({'event':'fatal','message':safe_error(exc)});return 1
     return 0
 

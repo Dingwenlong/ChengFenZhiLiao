@@ -13,7 +13,10 @@ function createRtcHost(returnFrame){
     r.closing=true;r.join=null;
     if(current===r)current=null;
     if(r.loaded&&!r.win.isDestroyed())r.win.webContents.send('rtc:command',{type:'leave'});
-    setTimeout(()=>destroy(r),650).unref();
+    // The SDK join may still be pending. Normally the renderer reports left
+    // after both peers exit; keep a watchdog for a hung renderer or SDK.
+    if(r.loaded)setTimeout(()=>destroy(r),25000).unref();
+    else destroy(r);
   }
   function failure(r){
     if(!r||r.closing)return;

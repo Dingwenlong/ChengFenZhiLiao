@@ -5,9 +5,6 @@ from voices import model_dir
 
 
 def load_recognizer():
-    import numpy as np
-    import sherpa_onnx
-
     folder = (model_dir() / 'asr').resolve()
     # The packaged service runs from the voice directory. Relative paths also
     # work with Windows native runtimes installed under a non-ASCII path.
@@ -16,6 +13,11 @@ def load_recognizer():
     model, tokens = folder / 'model.int8.onnx', folder / 'tokens.txt'
     if not model.is_file() or not tokens.is_file():
         raise ValueError('本机普通话识别模型缺失，请使用完整发行目录，或在设备设置中选择北京百炼。')
+    try:
+        import numpy as np
+        import sherpa_onnx
+    except ImportError as exc:
+        raise ValueError('本机普通话识别组件缺失，请使用完整发行目录，或在设备设置中选择北京百炼。') from exc
     recognizer = sherpa_onnx.OnlineRecognizer.from_zipformer2_ctc(
         tokens=str(tokens), model=str(model), num_threads=2, sample_rate=16000,
         enable_endpoint_detection=False, decoding_method='greedy_search')

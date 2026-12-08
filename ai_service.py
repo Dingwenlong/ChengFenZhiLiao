@@ -1,10 +1,4 @@
-"""User-initiated post-call processing with Alibaba Cloud Model Studio in Beijing.
-
-ASR: https://help.aliyun.com/zh/model-studio/qwen-asr-api-reference
-JSON output: https://help.aliyun.com/zh/model-studio/qwen-structured-output
-The API key stays in memory. Set DASHSCOPE_API_KEY and optionally
-DASHSCOPE_WORKSPACE_ID for a workspace-specific Beijing endpoint.
-"""
+"""Transcribe authorized audio with Beijing Model Studio and extract transcript evidence with Ark."""
 
 import base64
 import io
@@ -129,7 +123,7 @@ def transcribe(path: Path, key=None, workspace_id=None) -> str:
     return "\n".join(parts)
 
 
-def analyze(text: str, key=None, workspace_id=None, *, purpose='product', provider='bailian') -> dict:
+def analyze(text: str, key, *, purpose='product') -> dict:
     """Return {field: {value, evidence}} with exact transcript support, or nulls."""
     if not text or not text.strip():
         raise ValueError("请先生成或填写通话文字。")
@@ -147,16 +141,13 @@ def analyze(text: str, key=None, workspace_id=None, *, purpose='product', provid
         "一段连续逐字原话。没有充分依据时，value 和 evidence 均为 null。"
         "不要把未说明日期的相对时间换算成具体日期。"
     )
-    if provider=='ark':
-        if not key:raise ValueError('请配置方舟标准 API Key。')
-        settings=(key,ARK_CHAT)
-        parameters=dict(model=ARK_MODEL,thinking={'type':'enabled'},reasoning_effort='low')
-    elif provider=='bailian':
-        settings=_settings(key,workspace_id)
-        parameters=dict(model='qwen-flash',enable_thinking=False)
-    else:raise ValueError('未知的文字分析服务。')
-    content = _complete({**parameters, "messages":[{"role":"system","content":instruction},{"role":"user","content":text}],
-                         "response_format":{"type":"json_object"},"stream":False},settings)
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError('请配置方舟标准 API Key。')
+    content = _complete({
+        'model': ARK_MODEL, 'thinking': {'type': 'enabled'}, 'reasoning_effort': 'low',
+        'messages': [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': text}],
+        'response_format': {'type': 'json_object'}, 'stream': False,
+    }, (key.strip(), ARK_CHAT))
     try:
         result = json.loads(content)
     except ValueError:

@@ -9,10 +9,9 @@ import voices
 
 
 FILENAME = '成分知了配置.json'
-SECRETS = frozenset(('rtc_app_key', 'ark_key', 'key', 'openai_key', 'fish_key'))
+SECRETS = frozenset(('rtc_app_key', 'ark_key', 'key', 'fish_key'))
 _CHOICES = {
     'audio_transport': ('rtc', 'local'),
-    'inference_provider': ('ark', 'openai'),
     'asr_provider': ('local', 'dashscope'),
     'voice_provider': voices.PROVIDERS,
     'voice_id': tuple(voices.BY_ID),
@@ -82,6 +81,9 @@ def load(path):
     version = values.pop('schema_version', 1)
     if type(version) is not int or version != 1:
         raise ValueError('该便携配置版本与当前程序不兼容。')
+    # Version 1 files can contain the retired model selection and its credential.
+    values.pop('inference_provider', None)
+    values.pop('openai_key', None)
     _validated(values)
     optional = SECRETS | {'rtc_app_id', 'workspace_id'}
     return {k: v for k, v in values.items() if v or k not in optional}
@@ -117,7 +119,7 @@ def save(path, values):
 def write_template(destination):
     """Create a distributable template. Never copy environment credentials or overwrite an owner file."""
     values = dict(caller_name='', audio_transport='rtc', rtc_app_id='', rtc_app_key='', rtc_budget=10000,
-                  inference_provider='ark', ark_key='', openai_key='', key='', workspace_id='', fish_key='',
+                  ark_key='', key='', workspace_id='', fish_key='',
                   asr_provider='local', voice_provider='local',
                   voice_id=voices.DEFAULT, input_device='', output_device='', caller_device='',
                   agent_device='', auto_analyze=False)

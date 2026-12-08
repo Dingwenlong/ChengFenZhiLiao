@@ -57,6 +57,27 @@ class GuidedSpeechTests(unittest.TestCase):
             with self.assertRaises(ValueError): denied.start()
             synth.assert_not_called()
 
+    def test_oversized_turn_releases_speech_and_next_turn_can_complete(self):
+        detector=TurnDetector()
+        voice=array('h',[1000]*640).tobytes()
+        with self.assertRaisesRegex(RuntimeError,'35 秒'):
+            for _ in range(880):detector.feed(voice)
+        self.assertIsNone(detector.speech)
+        self.assertEqual((len(detector.history),detector.voiced,detector.quiet),(0,0,0))
+        for frame in [voice,voice]+[bytes(1280)]*15:result=detector.feed(frame)
+        self.assertEqual(result,(2,voice*2+bytes(1280)*15))
+
+    def test_captured_turn_after_disconnect_only_uses_local_recognition(self):
+        check=Mock(return_value=True)
+        controlled=agent(on_captured_request=check,disconnected=lambda:True)
+        controlled.stop()
+        cloud=Mock()
+        with patch('guided_voice.load_recognizer',return_value=lambda pcm:'请停止录音'):
+            with self.assertRaisesRegex(RuntimeError,'撤回'):
+                controlled._recognize_turn(cloud,b'captured')
+        cloud.assert_not_called()
+        check.assert_called_once_with('请停止录音')
+
     def test_price_change_aborts_mid_sentence(self):
         plan = {'text':'经审核文字', 'row':{'version':1}}
         valid = Mock(side_effect=[True, False]); output = Output()
