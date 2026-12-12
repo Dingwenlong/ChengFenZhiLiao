@@ -72,7 +72,7 @@ async function exercise(React,createRoot,SimCall){
 
 async function rendererBundle(contents){
   const bundle=await require('esbuild').build({stdin:{contents,resolveDir:__dirname},bundle:true,preserveSymlinks:true,write:false,
-    loader:{'.css':'empty','.ico':'dataurl'},banner:{js:'const fixtureImages=()=>({});'},
+    loader:{'.css':'empty','.ico':'dataurl','.wgsl':'text'},banner:{js:'const fixtureImages=()=>({});'},
     define:{'process.env.NODE_ENV':'"production"','import.meta.glob':'fixtureImages'}});
   return bundle.outputFiles[0].text;
 }

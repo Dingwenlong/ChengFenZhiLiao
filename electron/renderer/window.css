@@ -1,9 +1,9 @@
 /* Keep desktop chrome outside the scrollable workspace. */
 :root {
-  --header-height: 66px;
-  --scroll-thumb: #c6bfb2;
-  --scroll-thumb-hover: #a59d8d;
-  --scroll-thumb-active: #7f786a;
+  --header-height: 64px;
+  --scroll-thumb: #40485e;
+  --scroll-thumb-hover: #606c86;
+  --scroll-thumb-active: #8591ac;
 }
 
 html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
@@ -12,7 +12,7 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
 .global-nav {
   height: var(--header-height);
   min-height: var(--header-height);
-  padding-inline: clamp(20px, 3.2vw, 56px) 0;
+  padding-inline: clamp(22px, 3vw, 48px) 0;
   gap: clamp(12px, 2.2vw, 38px);
   user-select: none;
   app-region: drag;
@@ -27,7 +27,7 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
   right: 0;
   bottom: -1px;
   height: 2px;
-  background: linear-gradient(90deg, transparent 0%, var(--accent) 45%, #489782 65%, transparent 100%);
+  background: linear-gradient(90deg, transparent 0%, var(--accent) 45%, #82f4ff 65%, transparent 100%);
   background-size: 42% 100%;
   background-repeat: no-repeat;
   animation: busy-sweep 1.25s ease-in-out infinite;
@@ -39,8 +39,8 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
 }
 
 .global-nav .brand { flex: 0 0 auto; }
-.brand-wave { display: block; border-radius: 6px; box-shadow: 0 0 0 1px var(--ok-line); }
-.brand-wave-bars > rect {
+.brand-wave { display: block; color: var(--primary); }
+.brand-mark[data-running="true"] .brand-wave-bars > rect {
   transform-box: fill-box;
   transform-origin: center;
   animation: brand-wave-rise 940ms ease-in-out infinite alternate;
@@ -50,12 +50,12 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
 .brand-wave-bars > :nth-child(4) { animation-delay: -820ms; }
 .brand-wave-bars > :nth-child(5) { animation-delay: -390ms; }
 @keyframes brand-wave-rise {
-  from { transform: scaleY(0.45); fill: #6da394; }
-  to { transform: scaleY(1.35); fill: var(--accent); }
+  from { transform: scaleY(0.45); }
+  to { transform: scaleY(1.15); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .brand-wave-bars > rect { animation: none; }
+  .brand-mark[data-running="true"] .brand-wave-bars > rect { animation: none; }
   .brand-mark[data-running="true"] .brand-wave { border-bottom: 2px solid var(--accent); }
 }
 
@@ -63,15 +63,26 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
   app-region: no-drag;
   -webkit-app-region: no-drag;
 }
-.global-nav .settings-btn { flex: 0 0 auto; }
 .app-utilities {
   margin-left: auto;
   display: flex;
-  gap: 6px;
   align-items: center;
-  padding-right: 6px;
+  gap: 2px;
 }
-.app-utilities .settings-btn { margin-left: 0; }
+.app-utilities button { padding: 8px 11px; font-size: 13px; }
+.handoff > button.back-to-call { width: auto; padding-inline: 12px; font-weight: 600; }
+@media (max-width: 1110px) {
+  .global-nav { gap: 16px; }
+  .global-nav nav { gap: 2px; }
+  .global-nav nav button { padding-inline: 10px; }
+  .app-utilities button { padding: 8px; }
+}
+@media (max-width: 980px) {
+  .app-utilities button span { display: none; }
+}
+@media (max-width: 800px) {
+  .global-nav nav button svg { display: none; }
+}
 .call-outcomes { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 
 /* Native Windows-style top-right window controls */

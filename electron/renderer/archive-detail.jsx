@@ -63,7 +63,7 @@ export default function ArchiveDetail({detail, s, act, dialog}) {
       <Btn icon={Trash2} kind="quiet" disabled={busy || active || !canClear} onClick={clear}>清除内容</Btn></>}
     </div>
     {gemini?<p className="muted">Google Gemini 4 Live · 原生语音 · 本机直连　·　{c.gemini_consent_at?'已登记语音授权':'无有效语音授权'}</p>:
-      c.voice_id && <p className="muted">数字人　{s.voices?.find(v => v.id === c.voice_id)?.name || c.voice_id} · {c.voice_provider === 'fish' ? 'Fish Audio' : '本机音色'}　·　{c.audio_transport === 'rtc' ? '火山 RTC' : '本机直连'}{c.inference_provider === 'ark' && '　·　方舟 DeepSeek-V4.1-Flash'}</p>}
+      c.voice_id && <p className="muted">播报音色　{s.voices?.find(v => v.id === c.voice_id)?.name || c.voice_id} · {c.voice_provider === 'fish' ? 'Fish Audio' : '本机音色'}　·　{c.audio_transport === 'rtc' ? '火山 RTC' : '本机直连'}{c.inference_provider === 'ark' && '　·　方舟 DeepSeek-V4.1-Flash'}</p>}
     {article && <section className="data-section article-history">
       <h3>{article.title} · v{article.version}</h3>
       <p className="source">{article.purpose==='notice'?'消息通知':'产品介绍'}{article.source && '　·　'+article.source}</p>

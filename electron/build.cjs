@@ -71,7 +71,8 @@ async function build(){
     for (const file of ['使用说明.md','客户导入模板.csv']) {
       await fs.copyFile(path.join(__dirname,'..',file),path.join(directory,file));
     }
-    const notices=[];
+    const notices=['Liquid Orb Editor · https://github.com/LerSent001/orb\n'+
+      await fs.readFile(path.join(__dirname,'renderer','orb','LICENSE'),'utf8')];
     for(const dep of ['react','react-dom','scheduler','lucide-react','@volcengine/rtc','eventemitter3']) {
       for(const license of ['LICENSE','LICENSE.md','LICENSE.txt']) {
         try { notices.push(dep+'\n'+await fs.readFile(path.join(__dirname,'node_modules',dep,license),'utf8')); break; }

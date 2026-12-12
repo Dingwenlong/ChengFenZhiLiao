@@ -1,6 +1,6 @@
 import React,{useCallback,useEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
-import {AlertCircle,BookUser,Check,Headset,RefreshCw,Settings,X} from 'lucide-react';
+import {AlertCircle,BookUser,Check,Headset,RefreshCw,Settings,X,AudioLines,BookOpenText,History,Mic} from 'lucide-react';
 import {Btn,FormDialog,readError,request} from './shared';
 import Archive from './archive';
 import Articles from './articles';
@@ -14,7 +14,11 @@ import BrandMark from './brand-mark';
 import './styles.css';
 import './window.css';
 
-const nav=[['live','现场'],['articles','话术手册'],['archive','通话记录'],['sim','模拟通话']];
+const nav=[
+  ['live','现场',AudioLines], ['articles','话术手册',BookOpenText],
+  ['archive','通话记录',History], ['sim','模拟通话',Mic],
+];
+const utilities=[['contacts','客户资料',BookUser],['settings','设备设置',Settings]];
 const routes=new Set([...nav.map(([key])=>key),'contacts','settings']);
 function currentRoute(){
   const slug=window.location.hash.slice(1).replace(/^\//,'');
@@ -91,6 +95,49 @@ function App(){
  function showContactHistory(row){setHistoryContact({id:row.id,name:row.name||'客户'});setPage('archive')}
  const windowError=useCallback(error=>notify(readError(error),true),[notify]);
  const common={s,act,dialog,notify,refresh};
- return <div className="app-shell" aria-busy={pending}><header className="global-nav"><div className="brand"><BrandMark running={Boolean(s?.unattended?.enabled && !problem)}/><span>成分知了</span></div><nav aria-label="主要导航">{nav.map(([p,label])=><button key={p} id={'nav-'+p} aria-current={page===p?'page':undefined} className={page===p?'sel':''} onClick={()=>{if(p==='archive')setHistoryContact(null);setPage(p)}}>{label}</button>)}</nav><div className="app-utilities"><button id="nav-contacts" aria-label="客户资料" title="客户资料" aria-current={page==='contacts'?'page':undefined} className={'icon-btn '+(page==='contacts'?'sel':'')} onClick={()=>setPage('contacts')}><BookUser size={20}/></button><button id="nav-settings" aria-label="设备设置" title="设备设置" aria-current={page==='settings'?'page':undefined} className={'icon-btn settings-btn '+(page==='settings'?'sel':'')} onClick={()=>setPage('settings')}><Settings size={21}/></button></div><WindowControls onError={windowError}/></header>{s?.active&&persistent?.callId===s.active.id&&<div className="handoff" role="alert"><Headset size={16}/>{persistent.message}<button aria-label="关闭接手通知" onClick={()=>setPersistent(null)}><X size={15}/></button></div>}{problem?<div className="offline"><AlertCircle/><h2>工作台连接中断</h2><p>{problem}</p><Btn onClick={()=>refresh().catch(()=>{})} icon={RefreshCw}>重新连接</Btn></div>:!s?<div className="offline">正在打开本地工作区…</div>:page==='live'?<LiveHome act={act} notify={notify} refresh={refresh} s={activity?{...s,...activity}:s} controls={s.active?<CallControls s={s} act={act} dialog={dialog} showContact/>:null}/>:<main aria-labelledby={'nav-'+page} className={'page-body page-'+page} key={page}>{page==='contacts'?<Contacts {...common} go={setPage} importContacts={importContacts} saveContactTemplate={saveContactTemplate} showHistory={showContactHistory} query={contactQuery} applyQuery={applyContactQuery}/>:page==='articles'?<Articles {...common}/>:page==='archive'?<Archive {...common} contact={historyContact} clearContact={()=>setHistoryContact(null)}/>:page==='sim'?<SimCall s={s} refresh={refresh} notify={notify}/>:<DeviceSettings {...common}/>}</main>}{modal&&<FormDialog spec={modal} close={()=>setModal(null)}/>} {toast&&<div role={toast.bad?'alert':'status'} className={'toast '+(toast.bad?'bad':'')}>{toast.bad?<AlertCircle size={18}/>:<Check size={18}/>}<span>{toast.message}</span><button aria-label="关闭通知" onClick={()=>setToast(null)}><X size={15}/></button></div>}</div>
+ function link([route,label,Icon]){
+   const current=page===route;
+   return <button type="button" key={route} id={'nav-'+route} aria-label={label} title={label}
+     aria-current={current?'page':undefined} className={current?'sel':''}
+     onClick={()=>{if(route==='archive')setHistoryContact(null);setPage(route)}}>
+     <Icon size={17} strokeWidth={1.8}/><span>{label}</span>
+   </button>;
+ }
+ function workspace(){
+   if(problem)return <div className="offline">
+     <AlertCircle/><h2>工作台连接中断</h2><p>{problem}</p>
+     <Btn icon={RefreshCw} onClick={()=>refresh().catch(()=>{})}>重新连接</Btn>
+   </div>;
+   if(!s)return <div className="offline">正在打开本地工作区…</div>;
+   if(page==='live')return <LiveHome {...common} go={setPage} s={activity?{...s,...activity}:s}
+     controls={s.active?<CallControls s={s} act={act} dialog={dialog} showContact/>:null}/>;
+   return <main aria-labelledby={'nav-'+page} className={'page-body page-'+page} key={page}>
+     {page==='contacts'?<Contacts {...common} go={setPage} importContacts={importContacts}
+       saveContactTemplate={saveContactTemplate} showHistory={showContactHistory}
+       query={contactQuery} applyQuery={applyContactQuery}/>:
+       page==='articles'?<Articles {...common}/>:
+       page==='archive'?<Archive {...common} contact={historyContact} clearContact={()=>setHistoryContact(null)}/>:
+       page==='sim'?<SimCall s={s} go={setPage} refresh={refresh} notify={notify}/>:<DeviceSettings {...common}/>}
+   </main>;
+ }
+ return <div className="app-shell" aria-busy={pending}>
+   <header className="global-nav">
+     <div className="brand"><BrandMark running={Boolean(s?.unattended?.enabled&&!problem)}/><span>成分知了</span></div>
+     <nav aria-label="主要导航">{nav.map(link)}</nav>
+     <div className="app-utilities">{utilities.map(link)}</div>
+     <WindowControls onError={windowError}/>
+   </header>
+   {s?.active&&persistent?.callId===s.active.id&&<div className="handoff" role="alert">
+     <Headset size={16}/>{persistent.message}
+     {page!=='live'&&<button className="back-to-call" onClick={()=>setPage('live')}>回到现场</button>}
+     <button aria-label="关闭接手通知" onClick={()=>setPersistent(null)}><X size={15}/></button>
+   </div>}
+   {workspace()}
+   {modal&&<FormDialog spec={modal} close={()=>setModal(null)}/>}
+   {toast&&<div role={toast.bad?'alert':'status'} className={'toast '+(toast.bad?'bad':'')}>
+     {toast.bad?<AlertCircle size={18}/>:<Check size={18}/>}<span>{toast.message}</span>
+     <button aria-label="关闭通知" onClick={()=>setToast(null)}><X size={15}/></button>
+   </div>}
+ </div>
 }
 createRoot(document.getElementById('root')).render(<ErrorBoundary><App/></ErrorBoundary>);

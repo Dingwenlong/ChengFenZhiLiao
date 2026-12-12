@@ -161,7 +161,7 @@ async function createWindow(){
   session.defaultSession.setPermissionCheckHandler((wc,permission,_origin,details)=>
     allowMicrophone(window,wc,permission,details,entry));
   session.defaultSession.webRequest.onHeadersReceived((details,reply)=>reply({responseHeaders:{...details.responseHeaders,'Content-Security-Policy':["default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"]}}));
-  window=new BrowserWindow({width:1440,height:940,minWidth:1024,minHeight:680,show:false,frame:false,backgroundColor:'#f5f3ee',title:applicationTitle,icon:path.join(__dirname,'icon.ico'),autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true,webviewTag:false,devTools:!app.isPackaged}});
+  window=new BrowserWindow({width:1440,height:940,minWidth:1024,minHeight:680,show:false,frame:false,backgroundColor:'#0d0f16',title:applicationTitle,icon:path.join(__dirname,'icon.ico'),autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true,webviewTag:false,devTools:!app.isPackaged}});
   window.on('page-title-updated', event => event.preventDefault());
   for (const eventName of ['maximize','unmaximize','focus','blur','minimize','restore']) {
     window.on(eventName,notifyWindowState);

@@ -1,12 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
-import {Check,ChevronDown,Headphones,Square,Volume2} from 'lucide-react';
+import {AudioLines,Check,ChevronDown,Headphones,Square,Volume2} from 'lucide-react';
 import {request,readError} from './shared';
-
-const images=import.meta.glob('./assets/assistant/**/*.webp',{eager:true,import:'default'});
-export function portrait(id,pose='idle') {
-  const dir=id==='qinghe'?'':id+'/';
-  return images[`./assets/assistant/${dir}${pose}.webp`];
-}
 
 export function pcmSource(context,{pcm,rate}) {
   const bytes=Uint8Array.from(atob(pcm),c=>c.charCodeAt(0));
@@ -58,16 +52,16 @@ export default function VoicePicker({roster,selected,provider,locked,refresh}) {
   }
   if(!voice)return null;
   return <div className="voice-picker" ref={area}>
-    <button ref={button} type="button" className="voice-trigger" aria-label={'切换数字人，当前'+voice.name} aria-expanded={open} disabled={locked} onClick={()=>open?close():setOpen(true)}>
+    <button ref={button} type="button" className="voice-trigger" aria-label={'切换音色，当前'+voice.name} aria-expanded={open} disabled={locked} onClick={()=>open?close():setOpen(true)}>
       <Headphones size={16}/><b>{voice.name}</b>{!locked&&<ChevronDown size={13}/>}
     </button>
-    {open&&<div className="voice-options" role="group" aria-label="选择数字人">
-      <div className="voice-menu-head"><strong>选择数字人</strong><span>{provider==='fish'?'Fish Audio':'本机音色'}</span></div>
+    {open&&<div className="voice-options" role="group" aria-label="选择音色">
+      <div className="voice-menu-head"><strong>选择音色</strong><span>{provider==='fish'?'Fish Audio':'本机音色'}</span></div>
       {roster.map(v=>{
         const cloudOnly=provider!=='fish'&&v.local===false;
         return <div className={'voice-option '+(v.id===selected?'chosen':'')} key={v.id}>
         <button type="button" className="voice-choice" aria-label={'选用'+v.name} aria-pressed={v.id===selected} disabled={saving||cloudOnly} title={cloudOnly?'该音色仅支持 Fish Audio 云端合成':''} onClick={()=>choose(v.id)}>
-          <img src={portrait(v.id)} alt=""/><span><b>{v.name}</b><small>{v.tone}{cloudOnly?' · 仅云端':''}</small></span>{v.id===selected&&<Check size={14}/>}
+          <AudioLines size={18}/><span><b>{v.name}</b><small>{v.tone}{cloudOnly?' · 仅云端':''}</small></span>{v.id===selected&&<Check size={14}/>}
         </button>
         <button type="button" className="voice-listen" title={playing===v.id?'停止试听':'试听'+v.name} aria-label={(playing===v.id?'停止试听':'试听')+v.name} disabled={cloudOnly} onClick={()=>listen(v.id)}>{playing===v.id?<Square size={14}/>:<Volume2 size={16}/>}</button>
       </div>})}

@@ -14,7 +14,7 @@ async function until(check,message){
 let bundle;
 async function workbench(t){
   bundle??=esbuild.build({stdin:{contents:"import './renderer/main.jsx'",resolveDir:__dirname},bundle:true,
-    preserveSymlinks:true,write:false,loader:{'.css':'empty','.ico':'dataurl'},banner:{js:'const fixtureImages=()=>({});'},
+    preserveSymlinks:true,write:false,loader:{'.css':'empty','.ico':'dataurl','.wgsl':'text'},banner:{js:'const fixtureImages=()=>({});'},
     define:{'process.env.NODE_ENV':'"production"','import.meta.glob':'fixtureImages'}});
   const dom=new JSDOM('<div id="root"></div>',{url:'https://desk.invalid/#/sim',runScripts:'outside-only'});
   t.after(()=>dom.window.close());
@@ -45,6 +45,45 @@ function editValue(window,control,value){
     control.dispatchEvent(new window.Event('input',{bubbles:true}));
   }
 }
+
+test('orb presets persist across pages and preview never starts a real call', async t=>{
+  const {desk,emit,window,query}=await workbench(t);
+  const {click}=actions(window);
+  const operations=[];
+  desk.snapshot={...desk.snapshot,logs:[],contacts:[],voices:[{id:'qinghe',name:'清禾'}],
+    settings:{dialogue_provider:'ark',voice_provider:'local'},runtime:{phase:'idle'}};
+  desk.request=async op=>{
+    operations.push(op);
+    assert.ok(['activity','snapshot'].includes(op));
+    return op==='activity'?{}:desk.snapshot;
+  };
+  window.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+  window.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new window.Event('close'));};
+  emit({event:'phone_state'});
+  query('#nav-live').click();
+  await until(()=>query('.orb-trigger'),'orb selector did not load');
+  const orb=()=>query('.liquid-orb');
+  assert.equal(orb().dataset.style,'siri');
+  assert.equal(orb().dataset.renderer,'preview');
+  assert.equal(orb().dataset.state,'idle');
+  query('.orb-trigger').click();
+  await until(()=>query('.orb-dialog[open]'),'style gallery did not open');
+  const entries=window.document.querySelectorAll('.orb-gallery button');
+  assert.equal(entries.length,13);
+  assert.equal(new Set([...entries].map(b=>b.textContent)).size,13);
+  await click('量子丝带');
+  await until(()=>!query('.orb-dialog')&&orb().dataset.style==='particleRibbon','style not applied');
+  await click('预览状态');
+  await click('正在核对答复');
+  await until(()=>orb().dataset.state==='thinking','orb did not react');
+  query('#nav-sim').click();
+  await until(()=>query('.sim-call'),'did not enter rehearsal');
+  query('#nav-live').click();
+  await until(()=>orb()?.dataset.state==='idle','idle state did not return');
+  assert.equal(orb().dataset.style,'particleRibbon');
+  assert.ok(!operations.includes('unattended_start'));
+  assert.equal(query('.character'), null);
+});
 
 test('Gemini Live saves only typed credentials, keeps previous audio settings and skips unchanged device IDs',async t=>{
   const {desk,emit,window,query}=await workbench(t);
