@@ -54,6 +54,85 @@ class CallStoreTests(unittest.TestCase):
             self.assertEqual(self.store.contacts()[0]['name'],contact['name'])
         self.assertEqual(self.store.contacts()[0]['name'],'新姓名')
 
+    def test_consent_column_upgrade_preserves_marked_workspace_and_original_archive(self):
+        self.add_numbers(1)
+        cid = self.begin(self.tasks([1])[0])
+        self.store.finish_call(cid, 'no_answer')
+        self.store.set_permission(1, 'pending', '待复核')
+        with self.store._db(write=True) as db:
+            db.execute('ALTER TABLE calls DROP COLUMN gemini_consent_at')
+        reopened = Store(self.store.root)
+        self.assertEqual(reopened.path, self.store.path)
+        self.assertEqual(reopened.contacts()[0]['permission'], 'pending')
+        self.assertIsNone(reopened.get_call(cid)['gemini_consent_at'])
+        self.assertEqual(reopened.get_call(cid)['outcome'], 'no_answer')
+        self.assertFalse(reopened.get_call(cid)['historical'])
+
+        # An unmarked pre-article database is copied to a separate workspace.
+        with reopened._db(write=True) as db:
+            db.execute('ALTER TABLE calls DROP COLUMN gemini_consent_at')
+            db.execute('DROP TABLE article_workspace')
+        original = reopened.path.read_bytes()
+        migrated = Store(self.store.root)
+        self.assertNotEqual(migrated.path, reopened.path)
+        self.assertEqual(reopened.path.read_bytes(), original)
+        self.assertTrue(migrated.get_call(cid)['historical'])
+        self.assertIsNone(migrated.get_call(cid)['gemini_consent_at'])
+        with self.assertRaises(ValueError):
+            migrated.set_recording_consent(cid, gemini_authorized=True, article_authorized=True)
+        self.assertTrue(Store(self.store.root).get_call(cid)['historical'])
+
+    def test_gemini_only_uses_its_own_voice_and_local_audio(self):
+        self.add_numbers(1)
+        task, = self.tasks([1])
+        qid, contact, number, purpose, revision = task
+        for provider, transport, voice in [('gemini_live','rtc','gemini_live'), ('gemini_live','local','fish'),
+                                           ('gemini_live','local','local'), ('ark','local','gemini_live')]:
+            with self.subTest(provider=provider, transport=transport, voice=voice), self.assertRaises(ValueError):
+                self.store.start_call(qid, revision=revision, expected_target=(contact,number,purpose),
+                                      inference_provider=provider, audio_transport=transport, voice=('test',voice,''))
+        self.assertEqual(self.store.calls(), [])
+        cid = self.begin(task)
+        self.store.mark_phone(cid, 'active')
+        with self.assertRaises(ValueError):
+            self.store.set_recording_consent(cid, article_authorized=True, gemini_authorized=True)
+        self.store.set_recording_consent(cid, article_authorized=True)
+        self.assertTrue(self.store.can_stream(cid, contact))
+        self.assertIsNone(self.store.get_call(cid)['gemini_consent_at'])
+
+    def test_gemini_requires_distinct_voice_and_article_consent_and_revokes_both(self):
+        self.add_numbers(1)
+        (qid, contact, number, purpose, revision), = self.tasks([1])
+        cid = self.store.start_call(qid, revision=revision, expected_target=(contact,number,purpose),
+                                    inference_provider='gemini_live', audio_transport='local',
+                                    voice=('test','gemini_live','test-voice'))
+        grant = dict(article_authorized=True, gemini_authorized=True)
+        with self.assertRaises(ValueError):
+            self.store.set_recording_consent(cid, **grant)
+        self.store.mark_phone(cid, 'active')
+        verbal = ('本通说明', '我同意上述安排', True, False)
+        for invalid in ({}, {'article_authorized': True}, {'gemini_authorized': True},
+                        {**grant, 'gemini_authorized': 'true'}, {**grant, 'fish_authorized': True}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.store.set_recording_consent(cid, verbal=verbal, **invalid)
+            self.assertFalse(self.store.can_stream(cid, contact))
+            self.assertIsNone(self.store.get_call(cid)['automated_consent_quote'])
+        self.store.set_recording_consent(cid, **grant, verbal=verbal)
+        self.assertTrue(self.store.can_stream(cid, contact))
+        self.assertIsNone(self.store.get_call(cid)['ark_analysis_consent_at'])
+        self.store.set_recording_consent(cid, ark_analysis_authorized=True)
+        self.assertTrue(self.store.get_call(cid)['ark_analysis_consent_at'])
+        for field in ('article_consent_at', 'gemini_consent_at'):
+            with self.store._db(write=True) as db:
+                db.execute(f'UPDATE calls SET {field}=NULL WHERE id=?', (cid,))
+            self.assertFalse(self.store.can_stream(cid, contact))
+            self.store.set_recording_consent(cid, **grant)
+        self.store.revoke_recording_consent(cid)
+        self.assertFalse(self.store.can_stream(cid, contact))
+        call = self.store.get_call(cid)
+        for field in ('article_consent_at', 'gemini_consent_at', 'ark_analysis_consent_at'):
+            self.assertIsNone(call[field])
+
     def test_import_defaults_to_allowed_and_reimport_respects_dnc(self):
         path = self.root / "input.csv"
         path.write_bytes(("手机号,姓名,同意\n+86 138-1234-5678,王,是\n"

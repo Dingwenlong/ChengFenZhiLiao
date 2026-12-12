@@ -132,7 +132,7 @@ export default function Articles({s,dialog,refresh,notify}) {
         <div className="under-tabs article-tabs">{[['body','文章原文'],['try','试问']].map(([key,label])=>
           <button key={key} aria-pressed={tab===key} className={tab===key?'on':''} onClick={()=>setTab(key)}>{label}</button>)}</div>
         {tab==='body'?<div className="article-prose">{article.body}</div>
-          :article.enabled?<ArticleTrial key={article.id+':'+article.version} article={article} online={s.settings.has_ark_key && !s.article_demo_enabled}/>
+          :article.enabled?<ArticleTrial key={article.id+':'+article.version} article={article} online={s.settings.has_ark_key && s.settings.dialogue_provider!=='gemini_live' && !s.article_demo_enabled}/>
             :<p>此版本已停用。</p>}
       </article>:<p role="status">正在读取文章…</p>}
   </section>;

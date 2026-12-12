@@ -1,8 +1,8 @@
 """In-app simulated call for testing: voice in, voice out, no phone line.
 
-The session reuses the article dialogue, the offline Mandarin recogniser and the
-voice synthesiser, so a tester can repeat the whole flow — incoming call, answer,
-multi-turn conversation, hang-up — without dialling a real number.
+The session reuses the article dialogue and playback receipts. With an explicitly
+provided Live session it can send simulated utterances for remote processing.
+The greeting and fallback speech are then synthesised locally.
 
 Nothing here writes customer data: turns stay in memory and only the workbench
 log records that a simulation ran.
@@ -40,11 +40,13 @@ class SimCall:
     """One repeatable simulated call driven by the workbench."""
 
     def __init__(self, article, params, *, customer_name='', voice_id=voices.DEFAULT, voice_provider='local',
-                 voice_key='', lookup=None, recognize=None, synthesize=None, is_current=lambda: True,
+                 voice_key='', lookup=None, recognize=None, synthesize=None, live_session=None, is_current=lambda: True,
                  log=lambda *args, **kwargs: None, notify=lambda *args, **kwargs: None):
         self.article = dict(article)
         self.customer_name = customer_name
-        self.voice_id, self.voice_provider, self.voice_key = voice_id, voice_provider, voice_key
+        self._live_session = live_session
+        self.voice_id = voice_id
+        self.voice_provider, self.voice_key = ('local', '') if live_session is not None else (voice_provider, voice_key)
         self._recognize = recognize
         self._synthesize = synthesize or voices.synthesize
         self._is_current = is_current
@@ -60,7 +62,7 @@ class SimCall:
         self.clip = None
         self._clips = set()  # Every token this session issued, so stale receipts are told apart from unknown ones.
         self.dialogue = ArticleDialogue(article, params, customer_name=customer_name,
-                                        is_current=self._alive, lookup=lookup)
+                                        is_current=self._alive, lookup=None if live_session is not None else lookup)
 
     # ---- state -------------------------------------------------------
     def _alive(self):
@@ -77,14 +79,14 @@ class SimCall:
             return dict(
                 session_id=self.session_id, state=self.state, phase=self.phase,
                 ended_reason=self.ended_reason, ended_label=REASONS.get(self.ended_reason, ''),
-                customer_name=self.customer_name, voice_id=self.voice_id,
+                customer_name=self.customer_name, voice_id=self.voice_id, gemini_live=self._live_session is not None,
                 article=dict(id=self.article['id'], title=self.article['title'], version=self.article['version'],
                              purpose=self.article['purpose']),
                 turns=[dict(turn_id=t['turn_id'], question=t['question'], text=t['text'], kind=t['kind'],
                             citations=t['citations'], at=t['at'], heard=t.get('heard', ''),
                             spoken=t.get('spoken', True)) for t in self.turns],
                 clip=dict(token=self.clip['token'], duration=self.clip['duration']) if self.clip else None,
-                can_answer=self.state == 'ringing', can_speak=self.state == 'connected',
+                can_answer=self.state == 'ringing', can_speak=self.state == 'connected' and self.phase != 'thinking',
             )
 
     # ---- call control ------------------------------------------------
@@ -113,10 +115,18 @@ class SimCall:
             return self.snapshot()
 
     def _end(self, reason):
+        if self.state == 'ended':
+            return
         self.state = 'ended'
         self.phase = 'ended'
         self.ended_reason = reason
         self.clip = None
+        if self._live_session is not None:
+            try:
+                self._live_session.close()
+            except Exception:
+                # Transport exceptions can contain the handshake URL or customer data.
+                pass
         self._log('call', f'模拟通话结束：{REASONS.get(reason, reason)}')
         self._notify('changed', f'模拟通话结束：{REASONS.get(reason, reason)}')
 
@@ -127,10 +137,12 @@ class SimCall:
 
     # ---- conversation ------------------------------------------------
     def utter(self, text, heard=''):
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT:
+            raise ValueError('请输入不超过 500 字的模拟客户发言。')
+        if self._live_session is not None:
+            return self._live_turn(text=text.strip())
         with self._lock:
             self._require('connected')
-            if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT:
-                raise ValueError('请输入不超过 500 字的模拟客户发言。')
             self._interrupt()  # A customer speaking over the reply interrupts it, as on a real call.
             self.phase = 'thinking'
             try:
@@ -144,6 +156,8 @@ class SimCall:
     def utter_audio(self, pcm, rate=RATE):
         """Recognise one captured utterance, then answer it."""
         samples = self._decode(pcm, rate)
+        if self._live_session is not None:
+            return self._live_turn(pcm=samples)
         with self._lock:
             self._require('connected')
             self._interrupt()
@@ -157,6 +171,33 @@ class SimCall:
             if not text:
                 raise ValueError('未识别到语音，请靠近麦克风重试。')
             return self.utter(text, heard=text)
+
+    def _live_turn(self, **utterance):
+        with self._lock:
+            self._require('connected')
+            if self.phase == 'thinking':
+                raise ValueError('请等待上一轮模拟答复完成。')
+            self._interrupt()
+            if not self._alive():
+                self._end('error')
+                raise ValueError('文章已变化，模拟通话已结束。')
+            self.phase = 'thinking'
+        # The workbench can still read state or hang up and close the socket.
+        try:
+            plan, native_pcm = self._live_session.turn(self.dialogue, **utterance)
+            question = plan['question']
+            if native_pcm is not None and (
+                    not isinstance(native_pcm, (bytes, bytearray)) or not native_pcm or len(native_pcm) % 2):
+                raise ValueError
+        except Exception:
+            with self._lock:
+                if self.state == 'ended':
+                    raise ValueError('模拟通话已结束，请重新发起。') from None
+                self._end('error')
+            raise ValueError('Gemini 实时语音未能完成本轮答复，模拟通话已结束。') from None
+        with self._lock:
+            self._require('connected')
+            return self._commit(plan, question, question, native_pcm)
 
     def _decode(self, pcm, rate):
         if not isinstance(pcm, str) or not pcm:
@@ -178,7 +219,7 @@ class SimCall:
             raise ValueError(f'录音不能超过 {MAX_SECONDS} 秒。')
         return raw
 
-    def _commit(self, plan, question, heard):
+    def _commit(self, plan, question, heard, native_pcm=None):
         # A withdrawn consent or an explicit opt-out ends the call at once, exactly as a live call does:
         # nothing further is synthesised or played back.
         if plan.get('withdraw') or plan.get('declined'):
@@ -187,7 +228,7 @@ class SimCall:
         if not self.dialogue.still_current(plan) or not self.dialogue.authorize(plan, 'voice'):
             self._end('error')
             raise ValueError('文章或授权已变化，本轮答复未播报。')
-        return self._speak(plan, question, heard)
+        return self._speak(plan, question, heard, native_pcm)
 
     def _finish(self, plan, question, heard):
         self.turns.append(dict(turn_id=plan['turn_id'], question=question, text=plan['text'], kind=plan['kind'],
@@ -195,9 +236,10 @@ class SimCall:
                                heard=heard, spoken=False))
         return self.snapshot()
 
-    def _speak(self, plan, question, heard=''):
+    def _speak(self, plan, question, heard='', native_pcm=None):
         try:
-            pcm = self._synthesize(plan['text'], PLAYBACK_RATE, self.voice_id, self.voice_provider, self.voice_key)
+            pcm = native_pcm if native_pcm is not None else self._synthesize(
+                plan['text'], PLAYBACK_RATE, self.voice_id, self.voice_provider, self.voice_key)
         except Exception:
             self.dialogue.interrupted(plan)
             self.phase = 'listening'

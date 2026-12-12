@@ -227,6 +227,84 @@ class ArticleDialogueTests(unittest.TestCase):
         self.assertEqual(payload['paragraphs'][0]['text'], '标准价199元，您的编号是{{编号}}。')
         self.assertEqual(payload['question'], '编号{{编号}}能选199元这款吗？')
 
+    def test_spoken_numbers_and_repeated_fields_remain_private(self):
+        lookup = Mock(return_value={'kind':'handoff'})
+        d = ArticleDialogue(article('您的预约时间是{{预约时间}}。','notice'), {'预约时间':'周二10点'}, lookup=lookup)
+        d.reply('我的电话是一三八零零零零零零零一，预约时间是周二十点吗')
+        d.reply('幺三八，0000，零零零一，周二一零点吗')
+        payload = lookup.call_args.args[0]
+        self.assertEqual(payload['previous_question'], '我的电话是[号码]，预约时间是{{预约时间}}吗')
+        self.assertEqual(payload['question'], '[号码]，{{预约时间}}吗')
+        self.assertEqual(payload['paragraphs'][0]['text'], '您的预约时间是{{预约时间}}。')
+        self.assertNotIn('周二10点', json.dumps(d._payload(''), ensure_ascii=False))
+
+    def test_live_uses_only_selected_original_evidence_and_local_values(self):
+        model = Mock(side_effect=AssertionError('Live must not call the text provider'))
+        a = article('请携带预约凭证。\n预约时间为{{预约时间}}。\n地点是{{地点}}。', 'notice')
+        events = []
+        d = ArticleDialogue(a, {'预约时间':'周四上午十点','地点':'模拟门店A区'}, lookup=model,
+                            record=lambda event,plan:events.append(event))
+        self.assertEqual([p['paragraph'] for p in d._payload('')['paragraphs']], [1,2,3])
+        plan = d.live_reply('我几点到，地点在哪', [3,2])
+        self.assertEqual(plan['text'],'预约时间为周四上午十点。地点是模拟门店A区。')
+        self.assertEqual([p['paragraph'] for p in plan['citations']], [2,3])
+        self.assertEqual(plan['citations'][1]['text'],'地点是{{地点}}。')
+        self.assertTrue(d.authorize(plan))
+        self.assertTrue(d.completed(plan))
+        self.assertEqual(d.live_reply('要携带什么？', [1])['text'], '请携带预约凭证。')
+        self.assertEqual(d.live_reply('我收到了', [])['quote'], '我收到了')
+        self.assertEqual(events, ['started','played','ack'])
+        model.assert_not_called()
+
+    def test_live_rejects_malformed_unrelated_partial_and_price_suggestions(self):
+        d = ArticleDialogue(article('整机质保两年。\n保温12小时。\n杯身材质为不锈钢。\n防水款活动价99元。'), {})
+        for ids in (None, [], [True], ['1'], [1,1], [1,2,3,4], [999], {'paragraphs':[1]}, [2], [1,3]):
+            with self.subTest(ids=ids):
+                self.assertEqual(d.live_reply('保修多久？', ids)['kind'], 'handoff')
+        self.assertEqual(d.live_reply('保修多久？', [1])['text'], '整机质保两年。')
+        self.assertEqual(d.live_reply('材质是什么？', [3])['text'], '杯身材质为不锈钢。')
+        self.assertEqual(d.live_reply('防水吗？', [4])['kind'], 'handoff')
+        self.assertEqual(d.live_reply('可以开具发票吗？', [1])['kind'], 'handoff')
+        self.assertEqual(d.live_reply('几点开始、持续多久？', [2])['kind'], 'handoff')
+        self.assertEqual(d.live_reply('转人工问下材质', [3])['kind'], 'handoff')
+        other = ArticleDialogue(article('杯盖配有提绳。\n随行杯适合通勤。'), {})
+        self.assertEqual(other.live_reply('请问杯盖有提绳吗？', [1])['text'], '杯盖配有提绳。')
+        self.assertEqual(other.live_reply('请问杯盖有提绳吗？', [2])['kind'], 'handoff')
+        self.assertEqual(other.live_reply('随行杯怎么样？', [2])['kind'], 'handoff')
+        d.is_current = lambda: False
+        with self.assertRaises(ValueError):
+            d.live_reply('材质是什么？', [3])
+
+    def test_live_and_text_withdrawals_block_all_further_answers(self):
+        model = Mock(side_effect=AssertionError('must not send a withdrawal for lookup'))
+        for text,declined,withdraw in (('请你们不要再给我打电话了',True,False),
+                                        ('我撤回本次通话授权',False,True), ('不许录音',False,True),
+                                        ('不要再联系我，停止录音',True,True)):
+            for live in (True,False):
+                d = ArticleDialogue(article('随行杯材质为玻璃。'), {}, lookup=model)
+                result = d.live_reply(text, [1]) if live else d.reply(text)
+                self.assertEqual((result['end'],result['declined'],result['withdraw']),(True,declined,withdraw))
+                self.assertTrue(d.live_reply('材质是什么？', [1])['end'])
+        model.assert_not_called()
+
+    def test_expired_terms_and_local_dates_cannot_be_bypassed_by_recommendations(self):
+        for body, values in (
+                ('活动价99元。\n仅限会员，有效至2020年1月1日。', {}),
+                ('活动价99元。\n活动结束日期为2020年1月1日。', {}),
+                ('活动价99元。\n有效期：2020年1月1日-2020年1月2日。', {}),
+                ('活动价99元，活动时间：{{开始日期}}至{{结束日期}}。', {'开始日期':'2021年1月1日','结束日期':'2021年1月2日'}),
+                ('活动价99元。\n有效至{{结束日期}}。', {'结束日期':'2021年1月2日'})):
+            d = ArticleDialogue(article(body), values)
+            with self.subTest(body=body):
+                self.assertEqual(d.reply('活动价多少钱？')['kind'], 'handoff')
+                self.assertEqual(d.live_reply('活动价多少钱？', [1])['kind'], 'handoff')
+        d = ArticleDialogue(article('活动价99元。\n仅限会员，有效至2099年1月1日。'), {})
+        self.assertIn('仅限会员', d.live_reply('活动价多少钱？', [])['text'])
+        d = ArticleDialogue(article('标准价89元；会员价79元。'), {})
+        self.assertEqual(d.live_reply('多少钱？', [1])['kind'], 'clarify')
+        self.assertIn('79元', d.live_reply('会员价', [])['text'])
+        self.assertNotIn('89元', d.live_reply('再说一遍', [])['text'])
+
     def test_terminal_decisions_survive_later_turns_and_context_restore(self):
         lookup = Mock(side_effect=AssertionError('停止后不再请求模型'))
         for text,kind,withdraw in [('今天不方便','stop',False),('请不要再联系我','opt_out',False),('不要录音','stop',True)]:

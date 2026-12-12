@@ -9,6 +9,7 @@
   "key": "",
   "workspace_id": "",
   "fish_key": "",
+  "dialogue_provider": "ark",
   "asr_provider": "local",
   "voice_provider": "local",
   "voice_id": "qinghe",

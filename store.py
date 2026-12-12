@@ -140,6 +140,13 @@ class Store:
                 has_marker = source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='article_workspace'").fetchone()
                 marker = source.execute('SELECT historical_call_limit FROM article_workspace WHERE id=1').fetchone() if has_marker else None
                 if marker:
+                    # Only a marked workspace can be updated in place. Recheck under the
+                    # write lock in case another instance upgraded the same workspace.
+                    has_consent = "SELECT 1 FROM pragma_table_info('calls') WHERE name='gemini_consent_at'"
+                    if not source.execute(has_consent).fetchone():
+                        with open_db(path, write=True) as db:
+                            if not db.execute(has_consent).fetchone():
+                                db.execute('ALTER TABLE calls ADD COLUMN gemini_consent_at TEXT')
                     return path, marker[0]
                 if path == upgraded:
                     raise ValueError('文章工作库标识无效，请核对数据目录。')
@@ -219,7 +226,7 @@ class Store:
                 db.execute("ALTER TABLE calls ADD COLUMN purpose TEXT NOT NULL DEFAULT 'product'")
             for column in ('automated_record','automated_post'):
                 if column not in columns:db.execute(f'ALTER TABLE calls ADD COLUMN {column} INTEGER')
-            for column in ('voice_id','voice_provider','voice_reference','fish_consent_at','rtc_consent_at','ark_analysis_consent_at',
+            for column in ('voice_id','voice_provider','voice_reference','fish_consent_at','rtc_consent_at','ark_analysis_consent_at','gemini_consent_at',
                            'phone_connected_at','phone_ended_at','phone_disconnect_cause','automated_consent_quote','automated_consent_prompt'):
                 if column not in columns:
                     db.execute(f'ALTER TABLE calls ADD COLUMN {column} TEXT')
@@ -433,7 +440,14 @@ class Store:
                 raise ValueError('本批任务对象发生变化，请重新审阅名单。')
             at=_now()
             from article_runs import current_task
-            if inference_provider != 'ark' or not expected_target or not current_task(db,queue_id,revision):
+            if inference_provider not in ('ark','gemini_live'):
+                raise ValueError('不支持该文章对话服务。')
+            if inference_provider == 'gemini_live':
+                if audio_transport != 'local' or voice[1] != 'gemini_live':
+                    raise ValueError('Gemini Live 仅支持本机音频端点和 Gemini 实时语音。')
+            elif voice[1] == 'gemini_live':
+                raise ValueError('请先选择 Gemini Live 对话服务。')
+            if not expected_target or not current_task(db,queue_id,revision):
                 raise ValueError('文章或客户资料已变化，请重新检查文章批次。')
             if q['purpose']=='notice' and scope_checked is not True:
                 raise ValueError('请先核实现有许可覆盖该通知事项。')
@@ -592,6 +606,9 @@ class Store:
         with self._db() as db:
             return db.execute('''SELECT 1 FROM calls a JOIN contacts c ON c.id=a.contact_id
                 WHERE a.id=? AND c.id=? AND a.outcome='active' AND a.phone_ended_at IS NULL AND a.recording_consent=1
+                AND (a.inference_provider='ark' OR (a.inference_provider='gemini_live'
+                  AND a.audio_transport='local' AND a.voice_provider='gemini_live'
+                  AND a.gemini_consent_at IS NOT NULL AND a.article_consent_at IS NOT NULL))
                 AND c.permission='allowed' AND c.evidence<>'' ''',(call_id,contact_id)).fetchone() is not None
 
     def may_ask_consent(self,call_id):
@@ -603,7 +620,7 @@ class Store:
                 AND c.permission='allowed' AND trim(c.evidence)<>''""",(call_id,)).fetchone())
 
     def set_recording_consent(self, call_id, *, article_authorized=False, fish_authorized=False,
-                              rtc_authorized=False, ark_analysis_authorized=False, verbal=None):
+                              rtc_authorized=False, ark_analysis_authorized=False, gemini_authorized=False, verbal=None):
         self._require_editable(call_id)
         with self._db(write=True) as db:
             call=db.execute("SELECT * FROM calls WHERE id=? AND outcome='active'",(call_id,)).fetchone()
@@ -617,9 +634,18 @@ class Store:
                            (prompt,quote,int(record),int(post),call_id))
             if rtc_authorized and call['audio_transport']!='rtc':
                 raise ValueError('本通未选择火山 RTC。')
-            if ark_analysis_authorized and call['inference_provider']!='ark':
+            if type(gemini_authorized) is not bool:
+                raise ValueError('请明确确认本通 Gemini Live 语音授权。')
+            if call['inference_provider']=='gemini_live':
+                if fish_authorized or call['audio_transport']!='local' or call['voice_provider']!='gemini_live':
+                    raise ValueError('Gemini Live 语音设置与本通不符。')
+                if not (gemini_authorized or call['gemini_consent_at']) or not (article_authorized is True or call['article_consent_at']):
+                    raise ValueError('请先取得本通原始来话语音交由 Google Gemini Live 处理和文章问答的授权。')
+            elif gemini_authorized:
+                raise ValueError('本通未选择 Gemini Live。')
+            if ark_analysis_authorized and call['inference_provider'] not in ('ark','gemini_live'):
                 raise ValueError('本通未选择方舟文字分析。')
-            if (article_authorized or fish_authorized or rtc_authorized or ark_analysis_authorized) and not (call['seat_confirmed_connection_at'] or call['phone_connected_at']):
+            if (article_authorized or fish_authorized or rtc_authorized or ark_analysis_authorized or gemini_authorized) and not (call['seat_confirmed_connection_at'] or call['phone_connected_at']):
                 raise ValueError('请先在手机核对并确认接通，再登记本通单通自动授权。')
             self._mark(db,call,True)
             changed = db.execute("UPDATE calls SET recording_consent=1,recording_consent_at=COALESCE(recording_consent_at,?) "
@@ -632,6 +658,8 @@ class Store:
                 db.execute('UPDATE calls SET fish_consent_at=COALESCE(fish_consent_at,?) WHERE id=?',(_now(),call_id))
             if rtc_authorized:
                 db.execute('UPDATE calls SET rtc_consent_at=COALESCE(rtc_consent_at,?) WHERE id=?',(_now(),call_id))
+            if gemini_authorized:
+                db.execute('UPDATE calls SET gemini_consent_at=COALESCE(gemini_consent_at,?) WHERE id=?',(_now(),call_id))
             if ark_analysis_authorized:
                 db.execute('UPDATE calls SET ark_analysis_consent_at=COALESCE(ark_analysis_consent_at,?) WHERE id=?',(_now(),call_id))
 
@@ -651,7 +679,10 @@ class Store:
             if queue_unlink:
                 db.execute("""INSERT OR IGNORE INTO pending_recording_deletions(call_id,path)
                               SELECT id,recording FROM calls WHERE id=? AND recording<>''""",(call_id,))
-            changed = db.execute("UPDATE calls SET recording_consent=0,article_consent_at=NULL,fish_consent_at=NULL,rtc_consent_at=NULL,ark_analysis_consent_at=NULL,automated_consent_quote=NULL,automated_consent_prompt=NULL,recording='',transcript='',analysis='{}',analysis_updated_at=NULL WHERE id=? AND (outcome='active' OR ?)", (call_id,include_ended)).rowcount
+            changed = db.execute("""UPDATE calls SET recording_consent=0,article_consent_at=NULL,fish_consent_at=NULL,
+                rtc_consent_at=NULL,gemini_consent_at=NULL,ark_analysis_consent_at=NULL,automated_consent_quote=NULL,
+                automated_consent_prompt=NULL,recording='',transcript='',analysis='{}',analysis_updated_at=NULL
+                WHERE id=? AND (outcome='active' OR ?)""", (call_id,include_ended)).rowcount
             if not changed:
                 raise ValueError('请选择正在处理的通话。')
             db.execute('DELETE FROM call_facts WHERE call_id=?', (call_id,))

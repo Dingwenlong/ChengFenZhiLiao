@@ -4,3 +4,4 @@ sherpa-onnx==2.0.3
 numpy==2.2.6
 defusedxml==0.7.1
 pdfplumber==0.11.11
+websockets==17.4

@@ -14,7 +14,7 @@ async function portableTemplate(){
   // The only configuration the packager may read is this checked-in public template.
   const template=JSON.parse(await fs.readFile(path.join(__dirname,'portable-settings.template.json'),'utf8'));
   const defaults={schema_version:1,rtc_budget:10000,audio_transport:'rtc',
-    asr_provider:'local',voice_provider:'local',voice_id:'qinghe',auto_analyze:false};
+    dialogue_provider:'ark',asr_provider:'local',voice_provider:'local',voice_id:'qinghe',auto_analyze:false};
   for(const key of ['caller_name','rtc_app_id','rtc_app_key','ark_key','key','workspace_id',
     'fish_key','input_device','output_device','caller_device','agent_device'])defaults[key]='';
   if(!template||Object.keys(template).length!==Object.keys(defaults).length ||

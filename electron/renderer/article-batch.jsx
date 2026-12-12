@@ -25,10 +25,13 @@ function RecipientList({rows, fields, values, setValue, selected, toggle}) {
   </section>;
 }
 
-function BatchPreparation({article, close, refresh, notify, callerName, demo}) {
+function BatchPreparation({article, close, refresh, notify, settings, demo}) {
   const [rows,setRows]=useState(null), [selected,setSelected]=useState(new Set()), [values,setValues]=useState({});
   const [checked,setChecked]=useState(null), [busy,setBusy]=useState(false), [error,setError]=useState(''), [retry,setRetry]=useState(0);
-  const [caller,setCaller]=useState(callerName||'');
+  const [caller,setCaller]=useState(settings.caller_name||'');
+  const [scopeChecked,setScopeChecked]=useState(false);
+  const notice=article.purpose==='notice';
+  const gemini=!demo&&settings.dialogue_provider==='gemini_live';
   const [record,setRecord]=useState(false), [note,setNote]=useState('');
   const lock=useRef(false);
   useEffect(()=>{
@@ -50,7 +53,7 @@ function BatchPreparation({article, close, refresh, notify, callerName, demo}) {
   }
   async function check() {
     if(lock.current)return;
-    lock.current=true;setBusy(true);setError('');setChecked(null);
+    lock.current=true;setBusy(true);setError('');setChecked(null);setScopeChecked(false);
     try {
       const recipients=rows.filter(r=>selected.has(r.contact_id)).map(r=>({contact_id:r.contact_id,params:values[r.contact_id]||{}}));
       const result=await request('article_check',{article_id:article.id,version:article.version,recipients});
@@ -59,12 +62,12 @@ function BatchPreparation({article, close, refresh, notify, callerName, demo}) {
   }
   async function start(e) {
     e.preventDefault();
-    if (!checked?.token || lock.current || (!demo && !caller.trim())) return;
+    if (!checked?.token || lock.current || (notice&&!scopeChecked) || (!demo && !caller.trim())) return;
     lock.current=true;setBusy(true);setError('');
     try {
-      if (demo) await request('article_demo_start',{article_token:checked.token,notice_scope_checked:true});
+      if (demo) await request('article_demo_start',{article_token:checked.token,notice_scope_checked:scopeChecked});
       else await request('unattended_start',{article_token:checked.token,caller_name:caller.trim(),
-        notice_scope_checked:true,record_calls:record,consent_note:record?note.trim():''});
+        notice_scope_checked:scopeChecked,record_calls:record,consent_note:record?note.trim():''});
       close();await refresh();notify(demo?'模拟联系已准备，确认接通后可开始对话。':'文章批次已启动。');
     } catch(ex){setError(readError(ex));setChecked(null);} finally{lock.current=false;setBusy(false);}
   }
@@ -82,10 +85,15 @@ function BatchPreparation({article, close, refresh, notify, callerName, demo}) {
     </section>}
     {checked?.token && <form className="article-start" onSubmit={start}>
       {!demo && <Field label="来电单位或服务名称"><input required value={caller} maxLength={60} onChange={e=>setCaller(e.target.value)}/></Field>}
+      {notice && <label className="article-check"><input type="checkbox" required checked={scopeChecked}
+        onChange={e=>setScopeChecked(e.target.checked)}/>已逐一核实每位客户的联系许可覆盖本次通知事项</label>}
       {!demo && <label className="article-check"><input type="checkbox" checked={record} onChange={e=>setRecord(e.target.checked)}/>在客户同意后录音</label>}
       {!demo && record && <Field label="录音补充告知（可选）"><input maxLength={400} value={note} onChange={e=>setNote(e.target.value)}/></Field>}
-      <p className="source">{demo?'使用本机模拟资料逐通文字演示。':'接通后先征询本通授权。必要问句与文章标准段落将由火山方舟 DeepSeek 处理，客户专属字段在本机替换。'}</p>
-      <Btn type="submit" icon={Play} kind="primary" disabled={busy||(!demo&&!caller.trim())}>
+      <p className="source">{demo?'使用本机模拟资料逐通文字演示。':gemini?
+        '接通后由本机清禾征询同意。客户同意后，Google Gemini 4 Live 接收原始来话音频和文章标准段落。客户专属字段由本机填入并播报。':
+        '接通后先征询本通授权。必要问句与文章标准段落将由火山方舟 DeepSeek 处理，客户专属字段在本机替换。'}</p>
+      {!demo&&record&&settings.auto_analyze&&<p className="source">经客户授权后，录音由北京百炼转写，转写文字由火山方舟分析。</p>}
+      <Btn type="submit" icon={Play} kind="primary" disabled={busy||(notice&&!scopeChecked)||(!demo&&!caller.trim())}>
         {demo?'开始模拟':'开始拨打'}</Btn>
     </form>}
   </>;
@@ -113,7 +121,7 @@ export default function ArticleBatch({s, close, refresh, notify}) {
       </select></Field>
       {!articles.length&&<p className="source">请先在「话术手册」上传并启用一篇文章。</p>}
       {article && <BatchPreparation key={article.id+':'+article.version} article={article} close={close}
-        refresh={refresh} notify={notify} demo={s.article_demo_enabled} callerName={s.settings.caller_name}/>}
+        refresh={refresh} notify={notify} demo={s.article_demo_enabled} settings={s.settings}/>}
     </div>
   </dialog>,document.body);
 }

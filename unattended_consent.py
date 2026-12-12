@@ -7,7 +7,7 @@ import unicodedata
 from array import array
 
 import voices
-from answer_rules import _decline_kind, _explicit_withdrawal, _utterance
+from answer_rules import _decline_kind, _explicit_withdrawal, _utterance, needs_consent_review
 from guided_voice import FRAME_MS, TurnDetector, _asr_frame, _rate, _sound
 from local_asr import load_recognizer
 
@@ -37,6 +37,8 @@ def _decision(quote):
     decline = _decline_kind(normalized)
     if decline == 'opt_out':
         return 'opt_out'
+    if needs_consent_review(normalized):
+        return 'review'
     if (decline or normalized in _NO or _explicit_withdrawal(normalized)
             or any(s in phrase for s in ('不同意','不愿意','不接受'))
             or re.search(r'(?:如果|除非).*(?:不要|不用|不)(?:录音|转写|云处理).*同意',normalized)):

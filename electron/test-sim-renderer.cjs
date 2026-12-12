@@ -116,6 +116,108 @@ async function workbench(t){
   return {desk,query,emit:event=>listener(event),window:dom.window};
 }
 
+test('simulated Gemini sessions require a key and a new opt-in for every call',async t=>{
+  const {desk,emit,query,window}=await workbench(t);
+  const article={id:5,title:'模拟话术',version:2,fields:[],enabled:true};
+  const requests=[];
+  const optIn=()=>query('.sim-setup input[type=checkbox]');
+  const button=label=>[...window.document.querySelectorAll('button')].find(b=>b.textContent===label);
+  const update=settings=>{
+    desk.snapshot={active:null,sim:null,articles:[article],settings};
+    emit({event:'phone_state'});
+  };
+  desk.request=async(op,args)=>{
+    if(op==='snapshot')return desk.snapshot;
+    if(op==='sim_incoming'){
+      requests.push(JSON.parse(JSON.stringify(args)));
+      const sim={article,gemini_live:args.gemini_authorized===true,state:'ringing',phase:'ringing',turns:[]};
+      desk.snapshot={...desk.snapshot,sim};
+      return sim;
+    }
+    if(op==='sim_hangup'){
+      desk.snapshot={...desk.snapshot,sim:{...desk.snapshot.sim,state:'ended',phase:'ended'}};
+      return desk.snapshot.sim;
+    }
+    if(op==='sim_reset'){desk.snapshot={...desk.snapshot,sim:null};return true;}
+    throw Error('Unexpected request '+op);
+  };
+  async function start(){
+    button('模拟来电').click();
+    await until(()=>button('坐席挂断')&&!button('坐席挂断').disabled,'simulated call did not start');
+  }
+  async function reset(){
+    button('坐席挂断').click();
+    await until(()=>button('再来一通')&&!button('再来一通').disabled,'simulated hangup failed');
+    button('再来一通').click();
+    await until(()=>button('模拟来电')&&!button('模拟来电').disabled,'simulation did not reset');
+  }
+  update({dialogue_provider:'ark',has_gemini_key:true});
+  await until(()=>query('.sim-setup'),'simulation setup missing');
+  assert.equal(optIn(),null);
+  const select=query('[aria-label="本通文章"]');
+  select.value=String(article.id);
+  select.dispatchEvent(new window.Event('change',{bubbles:true}));
+  update({dialogue_provider:'gemini_live',has_gemini_key:false});
+  await until(()=>optIn()?.disabled,'missing key did not disable the consent option');
+  assert.match(query('#sim-gemini-disclosure').textContent,/Gemini API Key/);
+  assert.match(query('.sim-head').textContent,/不拨打真实电话/);
+  assert.ok(!optIn().checked);
+  const ordinary={article_id:article.id,params:{},customer_name:''};
+  await start();
+  assert.deepEqual(requests[0],ordinary);
+  assert.match(query('.sim-head').textContent,/本地离线演练/);
+  await reset();
+  update({dialogue_provider:'gemini_live',has_gemini_key:true});
+  await until(()=>optIn()&&!optIn().disabled,'configured key did not enable opt-in');
+  assert.equal(optIn().checked,false);
+  assert.match(query('.sim-setup').textContent,/授权本次模拟通话连接 Google Gemini 4 Live/);
+  assert.match(query('#sim-gemini-disclosure').textContent,/虚构资料.*原始录音.*文字.*文章标准段落.*API 费用/);
+  optIn().click();
+  await until(()=>optIn().checked,'authorization failed');
+  await start();
+  assert.deepEqual(requests[1],{...ordinary,gemini_authorized:true});
+  assert.match(query('.sim-head').textContent,/Google Gemini 4 Live.*录完一句再发送/);
+  await reset();
+  assert.equal(optIn().checked,false);
+  await start();
+  assert.deepEqual(requests[2],ordinary);
+  assert.match(query('.sim-head').textContent,/本地离线演练/);
+});
+
+test('a pending Gemini simulation turn can be hung up without showing a late error',async t=>{
+  const {desk,emit,query,window}=await workbench(t);
+  const sim={state:'connected',phase:'listening',gemini_live:true,article:{title:'模拟话术',version:2},turns:[]};
+  desk.snapshot={active:null,sim,settings:{dialogue_provider:'gemini_live',has_gemini_key:true}};
+  let rejectTurn,reads=0;
+  desk.request=async(op,args)=>{
+    if(op==='snapshot'){reads++;return desk.snapshot;}
+    if(op==='sim_utter')return new Promise((_,reject)=>{rejectTurn=reject;});
+    if(op==='sim_hangup'){
+      assert.equal(args.side,'customer');
+      desk.snapshot={...desk.snapshot,sim:{...sim,state:'ended',phase:'ended',ended_label:'客户挂断'}};
+      return desk.snapshot.sim;
+    }
+    throw Error('Unexpected request '+op);
+  };
+  emit({event:'phone_state'});
+  await until(()=>query('.sim-say'),'live simulation did not load');
+  const input=query('.sim-say input');
+  Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set.call(input,'请介绍一下');
+  input.dispatchEvent(new window.Event('input',{bubbles:true}));
+  await until(()=>!query('.sim-say button').disabled,'message did not update');
+  query('.sim-say button').click();
+  await until(()=>rejectTurn&&query('.sim-say button').disabled,'turn was not pending');
+  const hangup=[...window.document.querySelectorAll('button')].find(b=>b.textContent==='客户挂断');
+  assert.equal(hangup.disabled,false);
+  hangup.click();
+  await until(()=>query('.sim-ended'),'pending turn blocked hangup');
+  const before=reads;
+  rejectTurn(Error('模拟通话已结束'));
+  await until(()=>reads>before,'late rejection did not settle');
+  assert.equal(query('.sim-error'),null);
+  assert.match(query('.sim-ended').textContent,/客户挂断/);
+});
+
 test('fatal events render a red alert and show reconnect controls',async t=>{
   const {emit,query}=await workbench(t);
   emit({event:'fatal',message:'本地服务断开'});

@@ -13,6 +13,7 @@ from datetime import date
 from pathlib import Path
 
 import android_phone
+import gemini_live
 import portable_config
 import auto_calls
 import sim_call
@@ -22,7 +23,7 @@ from article_runs import ArticleRuns, current_task
 from phone_watch import TelecomWatch
 import volc_rtc
 from ai_service import analyze, transcribe
-from answer_rules import _decline_kind, _explicit_withdrawal, _utterance
+from answer_rules import _decline_kind, _explicit_withdrawal, _utterance, needs_consent_review
 from article_demo import demo_mode, seed_demo
 from call_archive import archive_rows, read_history
 from guided_voice import GuidedAgent
@@ -104,7 +105,8 @@ class Service:
         self.record_dir.mkdir(exist_ok=True)
         self.recovered = self.db.recover_interrupted()
         self.notify = notify
-        self.config = dict(caller_name='',key=os.getenv('DASHSCOPE_API_KEY', ''), workspace_id=os.getenv('DASHSCOPE_WORKSPACE_ID', ''),
+        self.config = dict(dialogue_provider='ark',gemini_key='' if self.demo_model else os.getenv('GEMINI_API_KEY','').strip(),
+                           caller_name='',key=os.getenv('DASHSCOPE_API_KEY', ''), workspace_id=os.getenv('DASHSCOPE_WORKSPACE_ID', ''),
                            asr_provider='dashscope' if os.getenv('DASHSCOPE_API_KEY','').strip() else 'local',
                            caller_device='', agent_device='', input_id=None, output_id=None, auto_analyze=False,
                            audio_transport='rtc', rtc_budget=volc_rtc.FREE_MINUTES,
@@ -113,9 +115,13 @@ class Service:
                            fish_key='' if self.demo_model else (os.getenv('FISH_API_KEY') or os.getenv('FISH_AUDIO_API_KEY','')))
         with self.db._db() as db:
             saved=db.execute('SELECT voice_id,provider FROM voice_defaults WHERE id=1').fetchone()
-            connection=db.execute('SELECT audio_transport,rtc_app_id,rtc_budget FROM connection_defaults WHERE id=1').fetchone()
+            connection=db.execute('SELECT audio_transport,rtc_app_id,rtc_budget,inference_provider FROM connection_defaults WHERE id=1').fetchone()
         if connection:
-            self.config.update(dict(connection))
+            saved_connection=dict(connection)
+            previous=saved_connection.pop('inference_provider')
+            self.config.update(saved_connection)
+            if previous=='gemini_live' and not self.portable_path and not self.demo_model:
+                self.config['dialogue_provider']=previous
         if self.config['audio_transport']=='rtc':
             self.config['asr_provider']='local'
         if self.demo_model:
@@ -140,6 +146,7 @@ class Service:
         self.dialogue = None
         self.demo_pending = False
         self.disposition = None
+        self.pending_consent_review = None
         self.lock = threading.RLock()
         self.jobs = queue.Queue(maxsize=10)
         self.processing = set()
@@ -162,6 +169,16 @@ class Service:
         cancel_batch=self.batch if op=='unattended_stop' else None
         if cancel_batch:cancel_batch.cancel.set()
         if op in ('article_demo_turn','voice_sample','article_try','article_file'):return handler(**args)
+        if op in ('sim_utter','sim_utter_audio'):
+            with self.lock:
+                self._sim_guard()
+                simulation=self._sim()
+            action=simulation.utter if op=='sim_utter' else simulation.utter_audio
+            result=action(**args)
+            with self.lock:
+                if self.sim is not simulation or self.closed:
+                    raise ValueError('模拟通话已切换。')
+            return result
         with self.lock:
             if self.closed:
                 raise ValueError('工作台已关闭。')
@@ -195,7 +212,8 @@ class Service:
         return call
 
     def _private_settings(self):
-        return {**{k:v for k,v in self.config.items() if k not in ('key','fish_key','ark_key','rtc_app_key')},
+        return {**{k:v for k,v in self.config.items() if k not in ('key','fish_key','ark_key','rtc_app_key','gemini_key')},
+                'has_gemini_key':bool(self.config['gemini_key']),
                 'portable_path':str(self.portable_path) if self.portable_path else '',
                 'has_key':bool(self.config['key']),
                 'has_ark_key':bool(self.config['ark_key']),'has_rtc_key':bool(self.config['rtc_app_key']),
@@ -244,11 +262,15 @@ class Service:
         self.voice_id,self.voice_provider=ident,provider
 
     def op_select_voice(self, voice_id):
+        if self.config['dialogue_provider']=='gemini_live':
+            raise ValueError('Gemini 实时语音使用独立音色。')
         self._set_voice(voice_id,self.voice_provider)
         return True
 
     def op_voice_sample(self, voice_id):
         with self.lock:
+            if self.config['dialogue_provider']=='gemini_live':
+                raise ValueError('Gemini 实时语音使用独立音色。')
             if self.closed or self.active or voice_id not in voices.BY_ID:
                 raise ValueError('请在空闲时选择数字人试听。')
             provider,key=self.voice_provider,self.config['fish_key']
@@ -321,7 +343,11 @@ class Service:
         if self.active and permission!='allowed' and self._current()['contact_id']==contact_id:
             self.op_bot_stop()
             self.op_record_stop()
-            if permission=='blocked': self.disposition='declined'
+            if permission=='blocked':
+                self.disposition='declined'
+                if self.batch:
+                    self.batch.end_reason='客户要求停止后续联系。'
+                    self.voice_phase='handoff'
         return True
 
     def op_search_contacts(self, keyword='', day='', permission='', status=''):
@@ -352,10 +378,11 @@ class Service:
             raise ValueError('文章版本已变化，请重新选择。')
         return self.article_runs.check(article_id,recipients)
 
-    def op_article_demo_start(self,article_token,notice_scope_checked=True):
+    def op_article_demo_start(self,article_token,notice_scope_checked=False):
         if self.demo_model!='fixture' or self.active or self.batch:
             raise ValueError('请在空闲的离线模拟工作台中演示文章。')
-        self.article_runs.peek(article_token)
+        if self.article_runs.peek(article_token)['purpose']=='notice' and notice_scope_checked is not True:
+            raise ValueError('请核实模拟名单的通知范围。')
         self.article_demo_tasks=self.article_runs.activate(article_token)
         return self.op_article_demo_next()
 
@@ -381,7 +408,7 @@ class Service:
             article=self.articles.get(positive(article_id))
             if not article['enabled'] or (version is not None and positive(version)!=article['version']):
                 raise ValueError('请重新选择已启用的文章版本。')
-            key=self.config['ark_key'] if not self.demo_model else ''
+            key=self.config['ark_key'] if not self.demo_model and self.config['dialogue_provider']=='ark' else ''
         def valid():
             if self.closed:return False
             latest=self.articles.get(article_id)
@@ -409,7 +436,9 @@ class Service:
         queue_id=positive(queue_id)
         if self.active is not None: raise ValueError('已有进行中的通话，请先登记结果。')
         phone=android_phone.connected_phone(expected_serial) if mode=='adb' else None
-        if mode!='manual' and self.config['audio_transport']=='rtc':
+        provider=self.config['dialogue_provider']
+        transport='local' if provider=='gemini_live' else self.config['audio_transport']
+        if mode!='manual' and transport=='rtc':
             self._rtc_media()  # validate credentials and budget before transmitting a dial request
         voice=voices.BY_ID[self.voice_id]
         handset=None
@@ -423,14 +452,18 @@ class Service:
             if initial.state!='ready':handset=None
         cancellation = self.batch.cancel if self.batch else None
         if cancellation is not None and cancellation.is_set():raise ValueError('无人值守已停止。')
+        identity=(('gemini_live','gemini_live',gemini_live.MODEL) if provider=='gemini_live' else
+                  (voice.id,self.voice_provider,voices.reference(voice,self.voice_provider)))
         self.active = self.db.start_call(queue_id,scope_checked=scope_checked,revision=revision,
-                    voice=(voice.id,self.voice_provider,voices.reference(voice,self.voice_provider)),
-                    inference_provider='ark',
-                    audio_transport=self.config['audio_transport'],
+                    voice=identity, inference_provider=provider, audio_transport=transport,
                     expected_number=target['phone'] if phone else None,expected_target=expected_target,
                     cancellation=cancellation,article_demo=article_demo)
         self.serial = self.disposition = self.voice_phase = None
         call = self._current()
+        if cancellation is not None and cancellation.is_set():
+            self.db.finish_call(self.active,'interrupted')
+            self.active=None
+            raise ValueError('批次已停止，未发送拨号请求。')
         try:
             if phone:
                 self.serial=phone[1]  # The OS may accept a call before ADB reports failure.
@@ -542,13 +575,16 @@ class Service:
         if self.batch:self.batch.cancel.set();self.batch.message('坐席已停止批次，正在结束当前电话')
         return self._hangup(call_id)
 
-    def op_unattended_start(self,article_token,caller_name='',notice_scope_checked=True,record_calls=False,consent_note=''):
+    def op_unattended_start(self,article_token,caller_name='',notice_scope_checked=False,record_calls=False,consent_note=''):
         if self.demo_model or self.active or self.batch:raise ValueError('请在空闲的正式工作台启动无人值守。')
+        if self.sim and self.sim.state!='ended':raise ValueError('请先结束模拟通话。')
         if not isinstance(caller_name,str) or not caller_name.strip() or len(caller_name)>60:raise ValueError('请填写实际来电单位或服务名称（最多 60 字）。')
         if type(notice_scope_checked) is not bool or type(record_calls) is not bool or not isinstance(consent_note,str) or len(consent_note)>400:
             raise ValueError('请核对批次授权设置。')
         self._refresh_portable_devices()
         article=self.article_runs.peek(article_token)
+        if article['purpose']=='notice' and not notice_scope_checked:
+            raise ValueError('请核实本批客户的联系许可涵盖这篇通知。')
         cfg=self.config
         if any(type(cfg[k]) is not int for k in ('input_id','output_id')):raise ValueError('请先选择这台电脑的来话与回话音频端点。')
         if record_calls and (not cfg['caller_device'] or not cfg['agent_device'] or cfg['agent_device']==cfg['caller_device']):
@@ -556,16 +592,19 @@ class Service:
         if record_calls:_ffmpeg()
         if record_calls and cfg['auto_analyze'] and (not cfg['key'] or not cfg['ark_key']):
             raise ValueError('自动转写与分析所需密钥未配置，请补齐或关闭自动分析。')
-        if cfg['audio_transport']=='rtc':self._rtc_media()
-        if cfg['asr_provider']=='dashscope' and not cfg['key']:raise ValueError('所选来话识别需要百炼密钥。')
-        if self.voice_provider=='fish' and not cfg['fish_key']:raise ValueError('所选音色需要 Fish Audio 密钥。')
-        if not cfg['ark_key']:raise ValueError('文章通话需要设备设置中的方舟标准 API Key。')
+        if cfg['dialogue_provider']=='gemini_live':
+            gemini_live.preflight(cfg['gemini_key'])
+        else:
+            if cfg['audio_transport']=='rtc':self._rtc_media()
+            if cfg['asr_provider']=='dashscope' and not cfg['key']:raise ValueError('所选来话识别需要百炼密钥。')
+            if self.voice_provider=='fish' and not cfg['fish_key']:raise ValueError('所选音色需要 Fish Audio 密钥。')
+            if not cfg['ark_key']:raise ValueError('文章通话需要设备设置中的方舟标准 API Key。')
         phone=android_phone.connected_phone()
         from guided_voice import _rate,_sound
         sd=_sound();_rate(sd,cfg['input_id'],'input');_rate(sd,cfg['output_id'],'output')
         if self.portable_path and caller_name.strip()!=cfg['caller_name']:self.op_settings(caller_name=caller_name.strip())
         tasks=self.article_runs.activate(article_token)
-        b=auto_calls.Batch(self,tasks,phone,caller_name.strip(),record_calls,consent_note.strip())
+        b=auto_calls.Batch(self,tasks,phone,caller_name.strip(),record_calls,consent_note.strip(),notice_scope_checked)
         self.batch=b
         threading.Thread(target=b.run,daemon=True).start()
         return {'count':len(tasks)}
@@ -600,16 +639,17 @@ class Service:
         self.db.mark_call(self._current()['id'],connected=True)
         return True
 
-    def op_consent(self,article_authorized=False,fish_authorized=False,rtc_authorized=False,ark_analysis_authorized=False):
-        return self._grant_consent(article_authorized,fish_authorized,rtc_authorized,ark_analysis_authorized)
+    def op_consent(self,article_authorized=False,fish_authorized=False,rtc_authorized=False,ark_analysis_authorized=False,gemini_authorized=False):
+        return self._grant_consent(article_authorized,fish_authorized,rtc_authorized,ark_analysis_authorized,gemini_authorized=gemini_authorized)
 
-    def _grant_consent(self,article_authorized,fish_authorized,rtc_authorized,ark_analysis_authorized,verbal=None):
+    def _grant_consent(self,article_authorized,fish_authorized,rtc_authorized,ark_analysis_authorized,verbal=None,gemini_authorized=False):
         self._check_phone_live()
         if self.handset and self.handset.state=='dialing':raise ValueError('请等待手机接通。')
         call=self._current()
-        if not all(type(v) is bool for v in (article_authorized,fish_authorized,rtc_authorized,ark_analysis_authorized)):raise ValueError('请明确确认本次授权。')
+        if not all(type(v) is bool for v in (article_authorized,fish_authorized,rtc_authorized,ark_analysis_authorized,gemini_authorized)):raise ValueError('请明确确认本次授权。')
         self.db.set_recording_consent(call['id'],article_authorized=article_authorized,fish_authorized=fish_authorized,
-                                      rtc_authorized=rtc_authorized,ark_analysis_authorized=ark_analysis_authorized,verbal=verbal)
+                                      rtc_authorized=rtc_authorized,ark_analysis_authorized=ark_analysis_authorized,
+                                      gemini_authorized=gemini_authorized,verbal=verbal)
         if verbal:
             self.db.log('permission','本机已取得本通明确口头同意。',call['id'],call['contact_id'])
             return True
@@ -621,6 +661,7 @@ class Service:
             self.db.log('permission','坐席已登记本通播报文字交由 Fish Audio 合成的授权。',call['id'],call['contact_id'])
         if article_authorized and not call['article_authorized']:
             name='火山方舟 DeepSeek-V4.1-Flash'
+            if gemini_authorized:name='Google Gemini 4 Live（含原始来话音频）'
             if self.demo_model=='fixture':name='离线模拟模型'
             self.db.log('permission',f'坐席已登记本通必要问句与文章段落交由 {name} 处理的授权。',call['id'],call['contact_id'])
         if not call['recording_consent']:
@@ -689,6 +730,11 @@ class Service:
         if not confirmed or not call['article_authorized']:
             raise ValueError('请先确认接通，并登记本通文章问答授权。')
         if not self.db.can_stream(ident,cid): raise ValueError('请先核对营销许可并登记本次 AI 与云处理同意。')
+        live=call['inference_provider']=='gemini_live'
+        if live:
+            if self.demo_model or not call['gemini_consent_at'] or call['audio_transport']!='local':
+                raise ValueError('请核对本通 Google Gemini 语音授权和本机音频端点。')
+            gemini_live.preflight(self.config['gemini_key'])
         rtc=None
         if call['audio_transport']=='rtc':
             if self.demo_model or not call['rtc_consent_at']:
@@ -703,11 +749,14 @@ class Service:
             row=db.execute('SELECT params_json,article_basis FROM daily_queue WHERE id=?',(call['queue_id'],)).fetchone()
         def permitted():
             if self.active!=ident or self.voice_token is not token:return False
+            if live and self.batch and self.batch.cancel.is_set():return False
             with self.db._db() as db:
-                auth=db.execute("""SELECT 1 FROM calls WHERE id=? AND outcome='active' AND phone_ended_at IS NULL
+                auth=db.execute("""SELECT inference_provider,gemini_consent_at FROM calls WHERE id=? AND outcome='active' AND phone_ended_at IS NULL
                     AND recording_consent=1 AND article_consent_at IS NOT NULL""",(ident,)).fetchone()
-                return bool(auth and current_task(db,call['queue_id'],row['article_basis']))
-        lookup=None if self.demo_model=='fixture' else create_lookup(self.config['ark_key'])
+                return bool(auth and auth['inference_provider']==call['inference_provider']
+                            and (not live or auth['gemini_consent_at'])
+                            and current_task(db,call['queue_id'],row['article_basis']))
+        lookup=None if live or self.demo_model=='fixture' else create_lookup(self.config['ark_key'])
         dialogue=ArticleDialogue(self.articles.get(call['article_id'],call['article_version']),json.loads(row['params_json']),
                 customer_name=call['name'],is_current=permitted,lookup=lookup,
                 record=lambda event,plan:self.article_runs.record(ident,event,plan))
@@ -753,16 +802,25 @@ class Service:
             phrase=_utterance(text)
             opt_out=_decline_kind(phrase)=='opt_out'
             withdraw=_explicit_withdrawal(phrase)
-            if not (opt_out or withdraw):return False
+            review=needs_consent_review(phrase)
+            if not (opt_out or withdraw or review):return False
             with self.lock:
                 if not disconnected() and (self.active!=ident or self.voice_token is not token):return False
+                if review:
+                    if self.active==ident:
+                        self.pending_consent_review=ident
+                        if self.batch:self.batch.cancel.set()
+                        self._quiesce_phone(ident,True)
+                        self.db.log('permission','疑似停联或撤回请求，已暂停自动处理，等待人工核对。',ident,cid)
+                        self.notify('handoff','疑似停联或撤回请求。请人工核实意愿，按实际情况登记停联或撤回同意。')
+                    return True
                 if opt_out:declined()
                 if withdraw:
                     self._revoke_call(self.db.get_call(ident))
                     self.notify('changed','客户撤回处理同意，已停止采集。')
             return True
-        def reply(text):
-            result=dialogue.reply(text)
+        def reply(text,paragraph_ids=None):
+            result=dialogue.live_reply(text,paragraph_ids or []) if live else dialogue.reply(text)
             with self.lock:
                 if self.batch and self.active==ident and self.voice_token is token:
                     self.batch.last_activity=time.monotonic()
@@ -802,13 +860,16 @@ class Service:
                 return False
             return dialogue.can_process() and (rtc is None or bool(self.db.get_call(ident)['rtc_consent_at']))
 
-        bot=GuidedAgent(self.config['input_id'],self.config['output_id'],status,key=self.config['key'],
-                        workspace_id=self.config['workspace_id'],get_initial=dialogue.initial,get_reply=reply,
+        options=(dict(api_key=self.config['gemini_key'],paragraphs=dialogue._payload('')['paragraphs'])
+                 if live else dict(key=self.config['key'],workspace_id=self.config['workspace_id'],
+                                   render_voice=render_voice,asr_provider=self.config['asr_provider'],rtc=rtc))
+        agent=gemini_live.GeminiAgent if live else GuidedAgent
+        bot=agent(self.config['input_id'],self.config['output_id'],status,**options,
+                        get_initial=dialogue.initial,get_reply=reply,
                         can_process=can_process,authorize=dialogue.authorize,still_current=dialogue.still_current,
                         on_decline=declined,on_handoff=handoff,on_phase=phase_change,
-                        on_played=notice_played,render_voice=render_voice,
+                        on_played=notice_played,
                         on_interrupted=dialogue.interrupted,
-                        asr_provider=self.config['asr_provider'],rtc=rtc,
                         on_captured_request=captured_request,disconnected=disconnected)
         self.voice_token=token;self.rtc_session=rtc
         try: bot.start()
@@ -923,6 +984,9 @@ class Service:
             self.db.log('error','通话已保存，录音保存失败。',ident,call['contact_id'])
             self.notify('error','通话已保存，录音保存失败。'+recording_error)
         call=self.db.get_call(ident)
+        if self.pending_consent_review==ident:
+            self.pending_consent_review=None
+            return True
         if (self.config['auto_analyze'] if auto_analyze is None else auto_analyze) and call['recording'] and not post_consent_error(call,'both'):
             try: self.op_process(ident,'both')
             except (RuntimeError, ValueError) as exc: self.notify('status',f'通话已保存，云端处理未开始。{exc}')
@@ -981,8 +1045,10 @@ class Service:
     def _sim_recognize(self, pcm):
         return self._sim_recognizer()(pcm)
 
-    def op_sim_incoming(self, article_id, params=None, customer_name=''):
+    def op_sim_incoming(self, article_id, params=None, customer_name='', gemini_authorized=False):
         self._sim_guard()
+        if self.sim and self.sim.state!='ended':raise ValueError('请先结束当前模拟通话。')
+        if type(gemini_authorized) is not bool:raise ValueError('请明确选择本次模拟授权。')
         article = self.articles.get(positive(article_id))
         if not article['enabled']:
             raise ValueError('请选择已启用的文章。')
@@ -992,11 +1058,19 @@ class Service:
         name = (customer_name or '').strip()
         if len(name) > 40:
             raise ValueError('模拟客户称呼请控制在 40 字以内。')
-        key = '' if self.demo_model else self.config['ark_key']
+        live=self.config['dialogue_provider']=='gemini_live'
+        session=None
+        if gemini_authorized:
+            if not live or self.demo_model:
+                raise ValueError('请在正式工作台选择 Gemini 实时语音模式。')
+            gemini_live.preflight(self.config['gemini_key'])
+            session=gemini_live.SimulationSession(self.config['gemini_key'])
+        key = '' if self.demo_model or live else self.config['ark_key']
         self.sim = sim_call.SimCall(
-            article, params, customer_name=name, voice_id=self.voice_id, voice_provider=self.voice_provider,
-            voice_key=self.config['fish_key'], lookup=create_lookup(key) if key else None,
-            recognize=self._sim_recognize, is_current=lambda: self._sim_article_current(article),
+            article, params, customer_name=name, voice_id=voices.DEFAULT if live else self.voice_id,
+            voice_provider='local' if live else self.voice_provider,
+            voice_key='' if live else self.config['fish_key'], lookup=create_lookup(key) if key else None,
+            live_session=session,recognize=self._sim_recognize, is_current=lambda: self._sim_article_current(article),
             log=self.db.log, notify=self.notify)
         self.db.log('call', f'模拟来电已创建：{article["title"]}')
         return self.sim.snapshot()
@@ -1033,6 +1107,7 @@ class Service:
 
     def op_sim_reset(self):
         self._sim_guard()
+        if self.sim and self.sim.state!='ended':self.sim.hangup()
         self.sim = None
         return True
 
@@ -1059,7 +1134,14 @@ class Service:
     def op_settings(self,**values):
         provider=values.pop('voice_provider',self.voice_provider)
         if any(k not in self.config for k in values): raise ValueError('不支持的设置项。')
-        if 'asr_provider' not in values and 'key' in values:
+        dialogue_provider=values.get('dialogue_provider',self.config['dialogue_provider'])
+        if dialogue_provider not in ('gemini_live','ark') or (self.demo_model and dialogue_provider!='ark'):
+            raise ValueError('请选择有效的业务对话模式。')
+        if self.active and (dialogue_provider!=self.config['dialogue_provider'] or 'gemini_key' in values):
+            raise ValueError('本通已固定对话模式和凭证，请结束后再切换。')
+        if self.sim and self.sim.state!='ended' and (dialogue_provider!=self.config['dialogue_provider'] or 'gemini_key' in values):
+            raise ValueError('请先结束模拟通话再切换对话模式或凭证。')
+        if 'asr_provider' not in values and 'key' in values and dialogue_provider=='ark':
             # Older clients use this key specifically to select Beijing speech recognition.
             values['asr_provider']='dashscope' if values['key'] else 'local'
         for k,v in values.items():
@@ -1082,7 +1164,7 @@ class Service:
             raise ValueError('本通已固定模型和音频通道，请结束通话后切换。')
         if self.demo_model and (new['audio_transport']!='local' or new['asr_provider']!='local' or provider!='local' or new['key']):
             raise ValueError('模拟工作台使用本机通道。')
-        for k in ('fish_key','ark_key','rtc_app_key'):
+        for k in ('fish_key','ark_key','rtc_app_key','gemini_key'):
             if k in values and (self.demo_model or any(ch.isspace() for ch in values[k])):
                 raise ValueError('请在正式工作台中填写有效的服务密钥。')
         if app_id!=self.config['rtc_app_id'] and 'rtc_app_key' not in values:
@@ -1094,16 +1176,16 @@ class Service:
                 raise ValueError('请先停止当前 AI 对话再切换来话识别方式。')
             if values['asr_provider']=='dashscope' and not values.get('key',self.config['key']):
                 raise ValueError('北京百炼识别需要填写百炼 API Key。')
-        if provider=='fish' and not (values.get('fish_key') or self.config['fish_key']):
+        if dialogue_provider=='ark' and provider=='fish' and not (values.get('fish_key') or self.config['fish_key']):
             raise ValueError('请先填写 Fish Audio API Key 再启用在线音色。')
-        changed=any(new[k]!=self.config[k] for k in preferences)
+        changed=dialogue_provider!=self.config['dialogue_provider'] or any(new[k]!=self.config[k] for k in preferences)
         if self.portable_path:
             if provider not in voices.PROVIDERS or (self.active and provider!=self.voice_provider):
                 raise ValueError('请在通话结束后选择有效的音色服务。')
             self._save_portable(new,values,self.voice_id,provider)
             self.voice_provider=provider
         elif provider!=self.voice_provider or changed:
-            self._set_voice(self.voice_id,provider,('ark', *(new[k] for k in preferences)) if changed else None)
+            self._set_voice(self.voice_id,provider,(dialogue_provider, *(new[k] for k in preferences)) if changed else None)
         self.config.update(values);return self._private_settings()
 
     def op_process(self,call_id,kind):
@@ -1162,6 +1244,7 @@ class Service:
         if self.active and not force:raise ValueError('请先结束并保存当前通话。')
         try:
             with ExitStack() as cleanup:
+                if self.sim and self.sim.state!='ended':cleanup.callback(self.sim.hangup)
                 if self.active:
                     cleanup.callback(self.db.finish_call,self.active,self.disposition or 'interrupted')
                     cleanup.callback(self.op_record_stop)
@@ -1236,7 +1319,7 @@ def main():
                             if media and media.session_id==request.get('sessionId'):
                                 media.accept(request.get('message',{}))
                             continue
-                        if request.get('op') in ('voice_sample','article_file','article_try') or (request.get('op')=='article_demo_turn' and svc.demo_model):
+                        if request.get('op') in ('voice_sample','article_file','article_try','sim_utter','sim_utter_audio') or (request.get('op')=='article_demo_turn' and svc.demo_model):
                             slot=sample_slots if request.get('op')=='voice_sample' else turn_slot
                             if not slot.acquire(blocking=False):raise ValueError('请等待上一次语音或文字处理完成。')
                             threading.Thread(target=run_turn,args=(request,slot),daemon=True).start()

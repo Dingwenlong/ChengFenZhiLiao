@@ -36,12 +36,20 @@ TIME_FACT = re.compile(r'\{\{[^{}]*(?:时间|日期|时段)[^{}]*\}\}|(?<!\d)\d{
                        r'星期[一二三四五六日天]|周[一二三四五六日天]|[上下]午|早上|晚上|中午|明天|今天')
 DURATION_FACT = re.compile(r'(?<![\d.])(?!(?:19|20)\d{2}\s*年)' + DURATION)
 PLACE_FACT = re.compile(r'地点|地址|场地|所在位置|位于|门店|[路街巷]\s*\d+')
-CONDITION = re.compile(r'限于|限[本新老会购]|仅|只适用|须|需出示|凭|有效期|截止|截至|有效至|到期日|生效日|不适用|不含|不可|不叠加|前提|条件|活动时间')
+# Live supplies candidate IDs, not the independent second review used for
+# text lookup. Require identifiable subject matter in the original passages.
+_LIVE_SUBJECTS = tuple(re.compile(pattern) for pattern in (
+    r'保修|质保', r'保温', r'续航', r'防水', r'重量|多重|克重', r'尺寸|多大',
+    r'材质|材料|不锈钢|塑料|玻璃', r'容量|毫升', r'便携|携带|随身',
+    r'报名', r'停车', r'售后', r'退货|退款|退换', r'清洗|清洁|洗涤',
+    r'使用方法|怎么用|如何使用', r'保存|储存|存放', r'充电', r'发货|配送|快递',
+))
+CONDITION = re.compile(r'限于|限[本新老会购]|仅|只适用|须|需出示|凭|有效期|截止|截至|有效至|到期日|生效日|不适用|不含|不可|不叠加|前提|条件|活动时间|活动日期|(?:开始|结束)(?:日期|时间)|已(?:结束|到期|过期|失效|作废)')
 _DATE = r'(\d{4})[年./-](\d{1,2})[月./-](\d{1,2})日?'
-_DEADLINE = re.compile(r'(?:截止(?:到|至|日期)?|截至|有效至|到期日)[：:\s]*(?:为|是)?[：:\s]*')
+_DEADLINE = re.compile(r'(?:截止(?:到|至|日期|时间)?|截至|有效(?:期)?至|到期日|结束(?:日期|时间))[：:\s]*(?:为|是)?[：:\s]*')
 _END_DATE = re.compile(r'(?:' + _DEADLINE.pattern + r'|[至到]\s*)' + _DATE)
-_START_DATE = re.compile(r'(?:生效日|开始日期|自|从)[：:\s]*'+_DATE)
-_DATE_RANGE = re.compile(_DATE+r'\s*(?:至|到|[~～—])\s*'+_DATE)
+_START_DATE = re.compile(r'(?:生效日(?:期)?|开始(?:日期|时间)|自|从)[：:\s]*(?:为|是)?[：:\s]*'+_DATE)
+_DATE_RANGE = re.compile(_DATE+r'\s*(?:至|到|[~～—–-])\s*'+_DATE)
 _PRICE_FILLER = re.compile(
     r'(?:请问一下|想了解一下|想问一下|请问|想了解|想知道|我想问|想问|问一下|麻烦告诉我|能告诉我|请告诉我|'
     r'我问的?是?|我是|如果我是|那如果是|我不是|没有|不是|无会员|作为|那种|这个|这款|这件|这只|这款产品|这个产品|'
@@ -53,14 +61,32 @@ HUMAN = re.compile(r'转人工|找人工|真人|找工作人员|办理下单|帮
 SENSITIVE = re.compile(r'\d|零|[一二三四五六七八九十百千万两半]+(?:元|点|月|日|号|折|天|周|年|小时|分钟|件|台)|价格|费[用率]|地址|地点|路口|门店|折扣|优惠|时间|日期|截止|会员|保证|绝对|无限|免费|退款|退货|赔付|终身|保修|质保|具有资质')
 TABLE_SEPARATOR = re.compile(r'\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?')
 REPEAT = {'请重复通知', '再说一遍', '请再说一遍', '能再说一遍吗', '请重复一下'}
+_SPOKEN_DIGITS = '零一二三四五六七八九'
+_SPOKEN_MAP = str.maketrans('0123456789', _SPOKEN_DIGITS)
+_NUMBER_DIGIT = r'[\d零〇幺两一二三四五六七八九]'
+_NUMBER = re.compile(r'(?<!\d)(?:\+?86[ -]?)?'+_NUMBER_DIGIT+r'(?:[\s,，、-]*'+_NUMBER_DIGIT+r'){10,}[Xx]?(?!\d)')
+
+
+def _spoken_field_values(value):
+    """Include common speech renderings without normalizing other article facts."""
+    yield value
+    if not re.search(r'[0-9]', value):
+        return
+    def spoken(match):
+        digits = match[0]
+        if len(digits) == 2 and digits[0] != '0':
+            tens, ones = map(int, digits)
+            return ('' if tens == 1 else _SPOKEN_DIGITS[tens]) + '十' + (_SPOKEN_DIGITS[ones] if ones else '')
+        return digits.translate(_SPOKEN_MAP)
+    yield re.sub(r'[0-9]+', spoken, value)
+    yield value.translate(_SPOKEN_MAP)
 
 
 def _question_for_model(text, name):
     if name and len(name.strip()) >= 2:
         text = text.replace(name.strip(), '该客户')
     text = re.sub(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}', '[邮箱]', text)
-    text = re.sub(r'(?<!\d)(?:(?:\+?86[ -]?)?1[3-9](?:[ -]?\d){9}|\d[\d -]{10,}\d[Xx]?)(?!\d)', '[号码]', text)
-    return text
+    return _NUMBER.sub('[号码]', text)
 
 
 def _labels(text):
@@ -86,7 +112,7 @@ def _price_in_force(text, today=None):
         begin.append(match.groups()[:3])
         end.append(match.groups()[3:])
     begin.extend(re.findall(_DATE+r'\s*(?:起生效|开始执行|起执行)',text))
-    end.extend(re.findall(_DATE+r'\s*(?:截止|到期|前有效)',text))
+    end.extend(re.findall(_DATE+r'\s*(?:截止|到期|前有效|结束)',text))
     try:
         return all(date(*map(int,fields))<=today for fields in begin) and all(
             today<=date(*map(int,fields)) for fields in end)
@@ -263,6 +289,7 @@ class ArticleDialogue:
         self.price_subject = ''
         self.pending_tier = None
         self.context = []
+        self._context_passages = []
         self.last_question = ''
         self._last = None
         self._playing = None
@@ -290,14 +317,42 @@ class ArticleDialogue:
             self._last = copy.deepcopy(plan)
         return plan
 
+    def _expand(self, text):
+        return TOKEN.sub(lambda m:self.params[m[1]], text)
+
+    def _has_price(self, passage):
+        return passage.is_price() or bool(TOKEN.search(passage.spoken) and AMOUNT.search(self._expand(passage.spoken)))
+
+    def _price_terms(self, price):
+        # A membership requirement is a condition, not necessarily a second price tier.
+        terms = []
+        for p in self.passages:
+            if (p.section and p.section != price.section) or self._has_price(p):
+                continue
+            text = self._expand(p.spoken)
+            if not (CONDITION.search(text) or _DATE_RANGE.search(text)):
+                continue
+            explicit_tier = _labels(' '.join(re.findall(
+                r'非会员价|会员价|普通价|标准价|活动价|促销价|限时价|优惠价|原价|划线价|常规价|日常价', text)))
+            if not explicit_tier or set(explicit_tier).intersection(_labels(price.spoken)):
+                terms.append(p)
+        return terms
+
     def _respond(self, chosen, question, prefix='', kind='answer', phrasing=None):
+        for p in chosen:
+            if self._has_price(p):
+                terms = self._price_terms(p)
+                dates = '。'.join(self._expand(t.spoken) for t in [p, *terms])
+                if not _price_in_force(dates) or any(t not in chosen for t in terms):
+                    return self._make('handoff', HANDOFF, question=question)
         text = phrasing or '。'.join(p.spoken.rstrip('。；;') for p in chosen)
-        text = prefix + TOKEN.sub(lambda m:self.params[m[1]], text)
+        text = prefix + self._expand(text)
         if len(text)>2000:
             return self._make('handoff', HANDOFF, question=question)
         if not text.endswith(('。','！','？','?','!')):
             text += '。'
         self.context = [p.number for p in chosen]
+        self._context_passages = list(chosen)
         return self._make(kind, text, chosen, question)
 
     def initial(self):
@@ -310,7 +365,7 @@ class ArticleDialogue:
             chosen = [p for p in self.passages if TOKEN.search(p.raw) or TIME_FACT.search(p.spoken) or PLACE_FACT.search(p.spoken)]
             # For a long notice, state the purpose and key details, rather than read the entire document.
             return self._respond((chosen or self.passages)[:2], '', f'您好，想跟您说一下{title}。', 'intro')
-        chosen = next((p for p in self.passages if not p.is_price() and p.spoken != title
+        chosen = next((p for p in self.passages if not self._has_price(p) and p.spoken != title
                        and len(p.spoken)<=180 and not p.raw.startswith('#')), None)
         if chosen:
             return self._respond([chosen], '', f'您好，想向您介绍一下{title}。', 'intro')
@@ -323,8 +378,7 @@ class ArticleDialogue:
         self.price_subject = ''
         self.pending_tier = None
         subject = re.sub(r'^(?:想买|购买|买)', '', _GAPS.sub('',_PRICE_FILLER.sub('',phrase))) or pending_subject
-        prices = [p for p in self.passages if p.is_price() or (
-            TOKEN.search(p.spoken) and AMOUNT.search(TOKEN.sub(lambda m:self.params[m[1]],p.spoken)))]
+        prices = [p for p in self.passages if self._has_price(p)]
         if not prices or RESTRICTED_PRICE.search(phrase):
             return self._make('handoff', HANDOFF, question=question)
         if subject and subject not in _GAPS.sub('',_utterance(self.article['title'])):
@@ -361,33 +415,28 @@ class ArticleDialogue:
         if not prices:
             return self._make('handoff', HANDOFF, question=question)
         price = prices[0]
-        # Include adjoining or general eligibility/deadline clauses, without joining another price tier.
-        terms = [p for p in self.passages if (not p.section or p.section==price.section)
-                 and not p.is_price() and CONDITION.search(p.spoken)
-                 and (not _labels(p.spoken) or set(_labels(p.spoken)).intersection(_labels(price.spoken)))]
-        dates = '。'.join(p.spoken for p in [price,*terms])
-        if not _price_in_force(dates):
-            return self._make('handoff', HANDOFF, question=question)
         if requested:
             price = price.price_for(requested[0])
-        if len(set(AMOUNT.findall(price.spoken)))>1 and len(_labels(price.spoken))<2:
+        if len(set(AMOUNT.findall(self._expand(price.spoken))))>1 and len(_labels(price.spoken))<2:
             return self._make('handoff', HANDOFF, question=question)
         self.price_subject = subject
-        return self._respond(sorted([price,*terms],key=lambda p:p.number),question,'价格说明是，')
+        return self._respond(sorted([price,*self._price_terms(price)],key=lambda p:p.number),question,'价格说明是，')
 
     def _payload(self, question):
         def sanitize(text, customer_turn=False):
             # Passages already contain raw template tokens. Only customer speech
             # may repeat an expanded value. Preserve digits embedded in prices.
             if customer_turn and self.params:
-                fields = {value:'{{'+name+'}}' for name,value in self.params.items()}
+                text = _NUMBER.sub('[号码]', text)
+                fields = {variant:'{{'+name+'}}' for name,value in self.params.items()
+                          for variant in _spoken_field_values(value)}
                 alternatives = []
                 for value in sorted(fields, key=len, reverse=True):
                     pattern = re.escape(value)
-                    if value[0].isascii() and value[0].isalnum():
-                        pattern = r'(?<![A-Za-z0-9])' + pattern
-                    if value[-1].isascii() and value[-1].isalnum():
-                        pattern += r'(?![A-Za-z0-9])'
+                    if (value[0].isascii() and value[0].isalnum()) or value[0] in _SPOKEN_DIGITS:
+                        pattern = r'(?<![A-Za-z0-9零一二三四五六七八九十])' + pattern
+                    if (value[-1].isascii() and value[-1].isalnum()) or value[-1] in _SPOKEN_DIGITS:
+                        pattern += r'(?![A-Za-z0-9零一二三四五六七八九十])'
                     alternatives.append(pattern)
                 text = re.sub('|'.join(alternatives), lambda m:fields[m[0]], text)
             text = re.sub(r'(?:我的?(?:地址|住址|身份证号码?)是?|我住在|我叫)[^，。！？,;；\n]{1,70}', '[客户资料]', text)
@@ -410,6 +459,36 @@ class ArticleDialogue:
         return self._make(self.stopped, text, question=question, withdraw=self.withdrawn)
 
     def reply(self, text):
+        return self._reply(text)
+
+    def live_reply(self, text, paragraph_ids):
+        """Review a Live transcript and paragraph suggestions locally, without a cloud lookup."""
+        return self._reply(text, live=True, paragraph_ids=paragraph_ids)
+
+    def _live_evidence(self, phrase, ids, topics):
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 3
+                or any(type(n) is not int or n not in self.by_number for n in ids)
+                or len(set(ids)) != len(ids) or RESTRICTED_PRICE.search(phrase)):
+            return []
+        chosen = [self.by_number[n] for n in sorted(ids)]
+        # An unrelated question must never bypass the local price/eligibility path.
+        if any(self._has_price(p) or p.raw.startswith('#') for p in chosen):
+            return []
+        subjects = [pattern for pattern in _LIVE_SUBJECTS if pattern.search(phrase)]
+        required = topics + subjects
+        if not required:
+            # For a topic outside the common list require literal article terms.
+            # Neither the product name nor polite filler identifies a fact.
+            subject = phrase.replace(_utterance(self.article['title']), '')
+            parts = re.split(r'请问|请介绍|想了解|有没有|能否|是否|可以|怎么|如何|什么|[有吗呢啊的是能要，,。？！\s]', subject)
+            required = [re.compile(re.escape(part), re.I) for part in parts if len(part) >= 2]
+        if not required or any(not any(t.search(p.spoken) for p in chosen) for t in required):
+            return []
+        if any(not any(t.search(p.spoken) for t in required) for p in chosen):
+            return []
+        return chosen
+
+    def _reply(self, text, *, live=False, paragraph_ids=None):
         if not self.can_process():
             raise ValueError('文章、客户资料或本通授权已经变化。')
         question = text.strip() if isinstance(text,str) and len(text)<=500 else ''
@@ -432,8 +511,8 @@ class ArticleDialogue:
                 raise ValueError('本通状态已变化。')
             return plan
         if phrase in REPEAT:
-            if self.context:
-                return self._respond([self.by_number[n] for n in self.context], question, '好的，')
+            if self._context_passages:
+                return self._respond(self._context_passages, question, '好的，')
             return self.initial()
         short = _GAPS.sub('',phrase)
         price_phrase = _NEGATED_PRICE.sub('', phrase)
@@ -451,6 +530,12 @@ class ArticleDialogue:
             topics.append(TIME_FACT)
         if PLACE_QUESTION.search(phrase):
             topics.append(PLACE_FACT)
+        if live:
+            self.last_question = question
+            chosen = self._live_evidence(phrase, paragraph_ids, topics)
+            if not chosen:
+                return self._make('handoff', HANDOFF, question=question)
+            return self._respond(chosen, question)
         candidates = [p for p in self.passages if any(t.search(p.spoken) for t in topics)] if topics else self.passages
         if topics and (not candidates or any(not any(t.search(p.spoken) for p in candidates) for t in topics)):
             return self._make('handoff', HANDOFF, question=question)
@@ -508,6 +593,7 @@ class ArticleDialogue:
             self.stopped = shadow.stopped
         self.withdrawn = self.withdrawn or shadow.withdrawn
         self.context = list(shadow.context)
+        self._context_passages = list(shadow._context_passages)
         self.last_question = shadow.last_question
 
     def authorize(self, plan, mode='voice'):

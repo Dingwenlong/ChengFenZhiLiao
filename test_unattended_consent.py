@@ -74,7 +74,9 @@ class ConsentTests(unittest.TestCase):
             self.assertNotEqual(consent._decision(words),'yes')
 
     def test_opt_out_and_decline_are_separate_and_take_effect_immediately(self):
-        for text,decision in [('请不要再联系我。','opt_out'),('我不同意本次通话。','no'),('请停止录音','no')]:
+        for text,decision in [('请不要再联系我。','opt_out'),('我不同意本次通话。','no'),('请停止录音','no'),
+                              ('请你们不要再给我打电话了','opt_out'),('以后不要再联系我','opt_out'),
+                              ('不许录音','no'),('我撤回本次通话授权','no')]:
             with self.subTest(text=text):
                 result,dev,_=self.run_ask([text],[self.speech])
                 self.assertEqual(result,(decision,text))

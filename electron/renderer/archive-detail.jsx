@@ -18,13 +18,14 @@ export default function ArchiveDetail({detail, s, act, dialog}) {
   const {call:c, article, notice:receipt, notice_turns, sdk_turns, audit} = detail;
   const busy = s.processing?.includes(c.id);
   const active = c.outcome === 'active';
+  const gemini = c.inference_provider === 'gemini_live';
   const editable = Boolean(article) && !c.historical;
   const facts = Object.keys(c.analysis || {}).length > 0;
   const canClear = detail.pending_media_delete || c.recording || c.transcript || facts || article?.body || article?.turns?.length;
 
   function process(kind) {
     const asr = kind === 'asr';
-    const provider = c.inference_provider === 'ark' ? '火山方舟 DeepSeek-V4.1-Flash' : '百炼';
+    const provider = gemini || c.inference_provider === 'ark' ? '火山方舟 DeepSeek-V4.1-Flash' : '百炼';
     dialog({title:asr ? '转写本通录音' : '提取通话要点',
       hint:asr ? '将本通录音提交给已配置的百炼语音识别服务。' : '将本通转写提交给' + provider + '，提取有原话依据的业务字段。',
       confirm:'开始处理', submit:() => request('process', {call_id:c.id, kind})});
@@ -61,7 +62,8 @@ export default function ArchiveDetail({detail, s, act, dialog}) {
       <Btn disabled={!c.transcript || busy || active} onClick={() => process('facts')}>提取要点</Btn>
       <Btn icon={Trash2} kind="quiet" disabled={busy || active || !canClear} onClick={clear}>清除内容</Btn></>}
     </div>
-    {c.voice_id && <p className="muted">数字人　{s.voices?.find(v => v.id === c.voice_id)?.name || c.voice_id} · {c.voice_provider === 'fish' ? 'Fish Audio' : '本机音色'}　·　{c.audio_transport === 'rtc' ? '火山 RTC' : '本机直连'}{c.inference_provider === 'ark' && '　·　方舟 DeepSeek-V4.1-Flash'}</p>}
+    {gemini?<p className="muted">Google Gemini 4 Live · 原生语音 · 本机直连　·　{c.gemini_consent_at?'已登记语音授权':'无有效语音授权'}</p>:
+      c.voice_id && <p className="muted">数字人　{s.voices?.find(v => v.id === c.voice_id)?.name || c.voice_id} · {c.voice_provider === 'fish' ? 'Fish Audio' : '本机音色'}　·　{c.audio_transport === 'rtc' ? '火山 RTC' : '本机直连'}{c.inference_provider === 'ark' && '　·　方舟 DeepSeek-V4.1-Flash'}</p>}
     {article && <section className="data-section article-history">
       <h3>{article.title} · v{article.version}</h3>
       <p className="source">{article.purpose==='notice'?'消息通知':'产品介绍'}{article.source && '　·　'+article.source}</p>

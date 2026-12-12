@@ -4,6 +4,7 @@ import time
 from datetime import date
 
 import unattended_consent
+import voices
 
 
 class Handset:
@@ -51,9 +52,12 @@ class Batch:
     silence_timeout=45
     call_timeout=600
 
-    def __init__(self,service,tasks,phone,caller,record,note):
+    def __init__(self,service,tasks,phone,caller,record,note,notice_scope_checked=False):
         self.s,self.tasks,self.phone=service,tasks,phone
         self.caller,self.record,self.note=caller,record,note
+        self.notice_scope_checked=notice_scope_checked
+        self.prompt_voice=(voices.DEFAULT if service.config['dialogue_provider']=='gemini_live'
+                           or service.voice_provider=='fish' else service.voice_id)
         self.day=date.today()
         self.cancel=threading.Event()
         self.call_id=None
@@ -73,7 +77,7 @@ class Batch:
     def run(self):
         s=self.s
         try:
-            recognize=unattended_consent.prepare(self.s.voice_id)
+            recognize=unattended_consent.prepare(self.prompt_voice)
             for index,(qid,contact,number,purpose,revision) in enumerate(self.tasks,1):
                 with s.lock:
                     if self.cancel.is_set() or s.closed:return
@@ -87,7 +91,7 @@ class Batch:
                         raise ValueError('文章名单的客户、号码或用途已变化，请重新检查。')
                     self.end_reason=''
                     self.keep_line=False
-                    self.call_id=s._start_call(qid,'adb',purpose=='notice',revision,self.phone[1],
+                    self.call_id=s._start_call(qid,'adb',self.notice_scope_checked,revision,self.phone[1],
                                                expected_target=(contact,number,purpose))['call_id']
                     self.message(f'第 {index}/{len(self.tasks)} 项 · 等待手机接通')
                 self.one_call(self.call_id,recognize,revision)
@@ -97,6 +101,8 @@ class Batch:
             with s.lock:
                 if self.cancel.is_set():return
                 s.op_bot_stop()
+                if s.active and self.keep_line:
+                    s.voice_phase='handoff'
                 try:s.op_record_stop()
                 except Exception:pass
                 # Never advance after an uncertain dispatch or radio state.
@@ -156,12 +162,16 @@ class Batch:
                     continue
                 c=s._current()
                 if not h.live:raise ValueError('本通已不处于可交流状态。')
-                cfg=dict(s.config);voice=s.voice_id
+                cfg=dict(s.config);voice=self.prompt_voice
                 external=[]
-                if c['audio_transport']=='rtc':external.append('双方语音通过火山实时音频传输')
-                external.append('必要的问题文字和本次文章资料由火山方舟处理')
-                if c['voice_provider']=='fish':external.append('需要播报的文字由 Fish Audio 合成')
-                if cfg['asr_provider']=='dashscope':external.append('您的来话由北京百炼识别')
+                live=c['inference_provider']=='gemini_live'
+                if live:
+                    external.append('您的原始来话音频和文章标准段落将交由谷歌 Gemini 4 Live 处理，用于实时语音问答')
+                else:
+                    if c['audio_transport']=='rtc':external.append('双方语音通过火山实时音频传输')
+                    external.append('必要的问题文字和本次文章资料由火山方舟处理')
+                    if c['voice_provider']=='fish':external.append('需要播报的文字由 Fish Audio 合成')
+                    if cfg['asr_provider']=='dashscope':external.append('您的来话由北京百炼识别')
                 if self.record:external.append('本次通话会录音')
                 if self.record and cfg['auto_analyze']:
                     external.append('录音由北京百炼转写，转写文字由火山方舟分析')
@@ -181,6 +191,8 @@ class Batch:
                     if s.active==cid:
                         s.disposition=result='declined'
                 if not self.current(cid):return
+                if decision=='review':
+                    raise ValueError('疑似停联或撤回请求，已暂停批次。请核对客户意愿并登记结果。')
                 if h.state=='disconnected' or h.transition:continue
                 if decision!='opt_out' and not allowed():raise ValueError('授权询问期间，通话状态或联系许可发生变化。')
                 if decision!='yes':
@@ -190,7 +202,7 @@ class Batch:
                     continue
                 s._grant_consent(article_authorized=True,fish_authorized=c['voice_provider']=='fish',
                     rtc_authorized=c['audio_transport']=='rtc',
-                    ark_analysis_authorized=self.record and cfg['auto_analyze'] and c['inference_provider']=='ark',
+                    gemini_authorized=live,ark_analysis_authorized=self.record and cfg['auto_analyze'],
                     verbal=(prompt,quote,self.record,self.record and cfg['auto_analyze']))
                 if self.record:s.op_record_start()
                 s.op_bot_start('article')

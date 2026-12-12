@@ -19,11 +19,16 @@ class PortableSettingsTests(unittest.TestCase):
             self.assertEqual(pc.config_path(), Path(pc.__file__).resolve().parent/pc.FILENAME)
 
     def test_template_is_reproducible_without_customer_secrets_or_machine_ids(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'ARK_API_KEY':'not-for-distribution'}):
+        env = {'ARK_API_KEY':'not-for-distribution', 'GEMINI_API_KEY':'not-for-distribution'}
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, env):
             file = Path(directory)/pc.FILENAME
             self.assertEqual(pc.load(file), {})
             pc.write_template(file)
             raw = json.loads(file.read_text(encoding='utf8'))
+            template = Path(__file__).parent/'electron'/'portable-settings.template.json'
+            self.assertEqual(raw, json.loads(template.read_text(encoding='utf8')))
+            self.assertEqual(raw['dialogue_provider'], 'ark')
+            self.assertNotIn('gemini_key', raw)
             saved = pc.load(file)
             self.assertTrue(all(raw[k] == '' for k in pc.SECRETS))
             self.assertFalse(pc.SECRETS.intersection(saved))
@@ -32,6 +37,23 @@ class PortableSettingsTests(unittest.TestCase):
             self.assertEqual((saved['audio_transport'],saved['rtc_budget']), ('rtc',10000))
             self.assertFalse(saved['auto_analyze'])
             with self.assertRaises(FileExistsError):pc.write_template(file)
+
+    def test_dialogue_provider_is_portable_but_gemini_key_is_only_in_memory(self):
+        self.assertNotIn('gemini_key', pc.KEYS)
+        self.assertNotIn('gemini_key', pc.SECRETS)
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/pc.FILENAME
+            for provider in ('ark', 'gemini_live'):
+                pc.save(file, {'dialogue_provider': provider})
+                self.assertEqual(pc.load(file), {'dialogue_provider': provider})
+            for invalid in ({'dialogue_provider': 'unknown'}, {'gemini_key': 'memory-only'}):
+                with self.assertRaises(ValueError):
+                    pc.save(file, invalid)
+                self.assertEqual(pc.load(file), {'dialogue_provider': 'gemini_live'})
+                self.assertNotIn('memory-only', file.read_text(encoding='utf8'))
+            file.write_text('{"gemini_key":"memory-only"}', encoding='utf8')
+            with self.assertRaises(ValueError):
+                pc.load(file)
 
     def test_previous_provider_and_credential_are_removed_on_save(self):
         with tempfile.TemporaryDirectory() as directory:

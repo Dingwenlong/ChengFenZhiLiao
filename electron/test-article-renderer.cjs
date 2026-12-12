@@ -36,6 +36,165 @@ function actions(window){
   return {btn,click};
 }
 
+function editValue(window,control,value){
+  if(control.tagName==='SELECT'){
+    control.value=value;
+    control.dispatchEvent(new window.Event('change',{bubbles:true}));
+  }else{
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set.call(control,value);
+    control.dispatchEvent(new window.Event('input',{bubbles:true}));
+  }
+}
+
+test('Gemini Live saves only typed credentials, keeps previous audio settings and skips unchanged device IDs',async t=>{
+  const {desk,emit,window,query}=await workbench(t);
+  const {click}=actions(window);
+  desk.snapshot.settings={input_id:2,output_id:5,voice_provider:'fish',asr_provider:'dashscope',audio_transport:'rtc',
+    workspace_id:'',rtc_budget:10000,rtc_used:0,rtc_app_id:'',caller_name:'预约中心',auto_analyze:false};
+  const saved=[];
+  desk.request=async(op,args)=>{
+    if(op==='snapshot')return desk.snapshot;
+    if(op==='devices')return {inputs:[{id:2,name:'内置麦克风'},{id:9,name:'来话 A'}],outputs:[],record:[]};
+    assert.equal(op,'settings');
+    saved.push(JSON.parse(JSON.stringify(args)));
+    const {gemini_key,...options}=args;
+    desk.snapshot.settings={...desk.snapshot.settings,...options,has_gemini_key:true};
+    return desk.snapshot.settings;
+  };
+  emit({event:'phone_state'});
+  query('#nav-settings').click();
+  const mode=()=>query('select[aria-label="实时对话模式"]');
+  const key=()=>query('input[aria-label="Gemini API Key"]');
+  await until(mode,'dialogue selector missing');
+  assert.equal(mode().value,'ark');
+  assert.ok(query('[aria-label="RTC AppKey"]'));
+  editValue(window,mode(),'gemini_live');
+  await until(key,'Gemini key field missing');
+  assert.equal(key().type,'password');
+  assert.match(query('#block-dialogue').textContent,/GEMINI_API_KEY/);
+  assert.equal(query('[aria-label="RTC AppKey"],[aria-label="数字人播报音色"],[aria-label="通话中的来话识别"]'),null);
+  assert.match(query('.settings-overview').textContent,/待填写 Gemini API Key/);
+  editValue(window,key(),'  test-only  ');
+  await until(()=>!query('.settings-chip.warn'),'Gemini required a legacy provider or recording devices');
+  query('.check-row input').click();
+  await until(()=>query('.settings-chip.warn')?.textContent.includes('录音自动分析'),'missing post-call credentials overlooked');
+  query('.check-row input').click();
+  const save=async n=>{
+    await click('保存设置');
+    await until(()=>saved.length===n&&query('.app-shell').getAttribute('aria-busy')==='false','save failed');
+  };
+  await save(1);
+  assert.deepEqual(saved[0],{dialogue_provider:'gemini_live',gemini_key:'test-only',workspace_id:'',auto_analyze:false,caller_name:'预约中心'});
+  assert.equal(key().value,'');
+  await click('扫描设备');
+  await until(()=>query('#block-audio option[value="9"]'),'device scan did not finish');
+  editValue(window,query('[aria-label="来电单位或服务名称"]'),'测试门店');
+  editValue(window,key(),'   ');
+  await save(2);
+  assert.equal(saved[1].caller_name,'测试门店');
+  for(const name of ['gemini_key','input_id','output_id'])assert.equal(Object.hasOwn(saved[1],name),false);
+  editValue(window,query('#block-audio option[value="9"]').parentElement,'9');
+  await save(3);
+  assert.equal(saved[2].input_id,9);
+  assert.equal(Object.hasOwn(saved[2],'output_id'),false);
+  editValue(window,mode(),'ark');
+  await until(()=>query('[aria-label="RTC AppKey"]'),'legacy mode did not return');
+  assert.equal(key(),null);
+  assert.equal(query('[aria-label="数字人播报音色"]').value,'fish');
+  assert.equal(query('[aria-label="通话中的来话识别"]').value,'dashscope');
+  await save(4);
+  assert.equal(saved[3].dialogue_provider,'ark');
+  assert.equal(Object.hasOwn(saved[3],'gemini_key'),false);
+  assert.equal(saved[3].audio_transport,'rtc');
+});
+
+test('Gemini mode explains live audio processing, leaves trials local and gates customer speech on consent',async t=>{
+  const {desk,emit,window,query}=await workbench(t);
+  const {btn,click}=actions(window);
+  const article={id:7,version:2,title:'随行杯',purpose:'product',enabled:true,fields:[],body:'随行杯标准价 98 元。'};
+  const call={id:18,name:'模拟客户',phone:'13800000018',article_id:7,article_title:article.title,article_version:2,
+    connected_at:'2026-03-01T10:00:00',purpose:'product',recording_consent:1,article_authorized:true,
+    inference_provider:'gemini_live',voice_id:'gemini_live',voice_provider:'gemini_live',audio_transport:'local'};
+  desk.snapshot={active:null,articles:[article],logs:[],voices:[{id:'qinghe',name:'清禾'}],unattended:{enabled:false},
+    settings:{dialogue_provider:'gemini_live',has_gemini_key:true,has_ark_key:true,caller_name:'预约中心',voice_provider:'fish'}};
+  let granted,start;
+  desk.request=async(op,args)=>{
+    switch(op){
+      case 'snapshot':return desk.snapshot;
+      case 'activity':return {logs:[]};
+      case 'article_get':return article;
+      case 'article_candidates':return [{contact_id:12,name:'陈女士',phone:'13800000012',scheduled:true}];
+      case 'article_check':return {title:article.title,version:2,count:1,token:'checked-article'};
+      case 'unattended_start':start=args;desk.snapshot={...desk.snapshot,active:call};return true;
+      case 'consent':granted=args;desk.snapshot={...desk.snapshot,active:{...call,gemini_consent_at:'2026-03-01T10:00:01'}};return true;
+      default:throw Error('unexpected '+op);
+    }
+  };
+  window.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+  window.HTMLDialogElement.prototype.close=function(){this.open=false;};
+  emit({event:'phone_state'});
+  await until(()=>query('.sim-head')?.textContent.includes('本地规则'),'live model mislabeled as simulation');
+  query('#nav-articles').click();
+  await until(()=>query('.article-index-row'),'article did not load');
+  query('.article-index-row').click();
+  await click('试问');
+  await until(()=>query('.article-trial'),'article trial did not open');
+  assert.match(query('.article-trial').textContent,/本机试问/);
+  query('#nav-live').click();
+  await click('开始无人值守');
+  assert.equal(query('.voice-picker'),null);
+  await until(()=>query('dialog[open]'),'batch did not open');
+  editValue(window,query('[aria-label="本批文章"]'),'7');
+  await click('检查文章');
+  await until(()=>query('.article-start'),'product batch check failed');
+  assert.match(query('.article-start').textContent,/Google Gemini 4 Live.*原始来话音频/);
+  assert.doesNotMatch(query('.article-start').textContent,/火山方舟/);
+  await click('开始拨打');
+  await until(()=>btn('补充 Gemini 语音授权'),'missing supplementary consent');
+  assert.equal(start.notice_scope_checked,false);
+  assert.ok(btn('开始文章对话').disabled);
+  await click('补充 Gemini 语音授权');
+  await until(()=>query('form.dialog'),'missing consent dialog');
+  assert.match(query('form.dialog').textContent,/Google Gemini 4 Live.*原始来话音频/);
+  assert.doesNotMatch(query('form.dialog').textContent,/Fish Audio|火山 RTC/);
+  const required=query('form.dialog').querySelectorAll('input[required]');
+  assert.equal(required.length,2);
+  required[0].click();
+  query('form.dialog button[type="submit"]').click();
+  assert.equal(granted,undefined);
+  required[1].click();
+  query('form.dialog button[type="submit"]').click();
+  await until(()=>granted&&!query('form.dialog')&&!btn('开始文章对话').disabled,'Gemini consent was not applied');
+  assert.deepEqual(JSON.parse(JSON.stringify(granted)),{call_id:18,article_authorized:true,gemini_authorized:true,
+    ark_analysis_authorized:false,rtc_authorized:false,fish_authorized:false});
+  query('#nav-settings').click();
+  await until(()=>query('[aria-label="实时对话模式"]')?.disabled,'mode should be locked for active calls');
+  assert.ok(query('input[aria-label="Gemini API Key"]').disabled);
+});
+
+test('archived Gemini calls keep the recorded voice provider and post-call analysis uses Ark',async t=>{
+  const {desk,emit,window,query}=await workbench(t);
+  const call={id:18,contact_id:12,name:'模拟客户',phone:'13800000018',purpose:'product',outcome:'connected',
+    started_at:'2026-03-01T10:00:00',ended_at:'2026-03-01T10:02:00',connected_at:'2026-03-01T10:00:20',
+    inference_provider:'gemini_live',voice_id:'gemini_live',voice_provider:'gemini_live',audio_transport:'local',
+    gemini_consent_at:'2026-03-01T10:00:21',ark_analysis_consent_at:'2026-03-01T10:00:21',transcript:'收到'};
+  desk.snapshot={settings:{dialogue_provider:'ark'},calls:[call]};
+  desk.request=async op=>{
+    if(op==='snapshot')return desk.snapshot;
+    if(op==='call_detail')return {call,article:{title:'随行杯',version:2,purpose:'product'}};
+    throw Error('unexpected '+op);
+  };
+  emit({event:'phone_state'});
+  query('#nav-archive').click();
+  await until(()=>query('.archive-row'),'archive did not open');
+  query('.archive-row').click();
+  await until(()=>query('.reader-title'),'archive detail did not load');
+  assert.match(query('.reader').textContent,/Google Gemini 4 Live.*已登记语音授权/);
+  await actions(window).click('提取要点');
+  await until(()=>query('form.dialog'),'missing post-call provider');
+  assert.match(query('.dialog-hint').textContent,/火山方舟/);
+});
+
 test('article handbook opens and the checked batch starts with its reviewed consent scope',async t=>{
   const {desk,emit,window,query}=await workbench(t);
   const article={id:7,version:2,title:'到店预约',purpose:'notice',enabled:true,fields:[]};
@@ -72,7 +231,15 @@ test('article handbook opens and the checked batch starts with its reviewed cons
   await until(()=>query('.article-check-result'),'check results did not render');
   assert.deepEqual(JSON.parse(JSON.stringify(calls.find(c=>c.op==='article_check').args)),
     {article_id:7,version:2,recipients:[{contact_id:12,params:{}}]});
-  assert.equal(btn('开始拨打').disabled,false);
+  assert.equal(btn('开始拨打').disabled,true);
+  const scope=query('.article-start input[type=checkbox][required]');
+  assert.equal(scope.checked,false);
+  scope.click();
+  await until(()=>!btn('开始拨打').disabled,'scope checkbox did not unlock the batch');
+  await click('检查文章');
+  await until(()=>query('.article-start input[type=checkbox][required]')?.checked===false,'scope was not reset on re-check');
+  assert.equal(btn('开始拨打').disabled,true);
+  query('.article-start input[type=checkbox][required]').click();
   await click('开始拨打');
   await until(()=>!query('dialog'),'checked batch did not start');
   assert.deepEqual(JSON.parse(JSON.stringify(calls.find(c=>c.op==='unattended_start').args)),

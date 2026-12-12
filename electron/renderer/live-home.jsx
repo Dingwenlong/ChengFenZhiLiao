@@ -26,7 +26,8 @@ const statFields=[
 const clockLabel = d=> {const t=new Date(d);return Number.isNaN(t.getTime())?'':t.toLocaleTimeString('zh-CN',{hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit'})};
 
 function ActivityFigure({s,controls,refresh}) {
-  const runtime=s.runtime, selected=s.active?.voice_id||s.voice_id;
+  const gemini=!s.article_demo_enabled&&(s.active?s.active.inference_provider:s.settings.dialogue_provider)==='gemini_live';
+  const runtime=s.runtime, selected=gemini?'qinghe':s.active?.voice_id||s.voice_id;
   const voice=s.voices.find(v=>v.id===selected)||s.voices[0];
   const attention=phoneAttention(s.active);
   const phase=attention?.phase||(poses[runtime?.phase]?runtime.phase:'idle');
@@ -44,7 +45,9 @@ function ActivityFigure({s,controls,refresh}) {
   const pose=poses[preview||phase];const Icon=pose.icon;
   const actual=attention?.label||runtime?.label||poses[phase].label;
   return <aside className="human-panel" aria-label="数字人状态" data-phase={phase} data-pose={preview||phase}>
-    <div className="human-head"><VoicePicker roster={s.voices} selected={selected} provider={s.settings.voice_provider} locked={Boolean(s.active)} refresh={refresh}/>
+    <div className="human-head">{gemini?
+      <button type="button" disabled className="voice-trigger" title="本机清禾征询同意，Google Gemini 4 Live 提供实时语音"><Headphones size={16}/><b>Gemini 4 Live</b></button>:
+      <VoicePicker roster={s.voices} selected={selected} provider={s.settings.voice_provider} locked={Boolean(s.active)} refresh={refresh}/>}
       {phase==='idle'&&<div className="pose-control" ref={menuRef}>
         <button ref={trigger} type="button" className="pose-trigger" aria-haspopup="true" aria-expanded={menu} onClick={()=>setMenu(!menu)}>动作预览 <ChevronDown size={13}/></button>
         {menu&&<div className="pose-options" role="group" aria-label="预览数字人动作">{previewPhases.map(k=><button key={k} type="button" onClick={()=>{setPreview(k);setMenu(false);trigger.current?.focus()}}>{poses[k].label}{(preview||phase)===k&&<Check size={14}/>}</button>)}</div>}
@@ -52,7 +55,7 @@ function ActivityFigure({s,controls,refresh}) {
     </div>
     <div className="portrait-stage"><div key={selected+pose.image} className="portrait-in"><img className={'character pose-'+pose.motion} src={portrait(voice.id,pose.image)} alt={voice.name+' · '+pose.label} draggable="false"/></div></div>
     <div className="human-caption"><div className={'state-seal state-'+(preview||phase)}><Icon size={23} strokeWidth={1.5}/></div>
-      <div aria-live="polite"><span>{voice.tone} · {preview?'动作预览':'实时状态'}</span><strong>{preview?pose.label:actual}</strong></div>
+      <div aria-live="polite"><span>{gemini?'原生语音':voice.tone} · {preview?'动作预览':'实时状态'}</span><strong>{preview?pose.label:actual}</strong></div>
       {preview?<button type="button" className="return-live" onClick={()=>setPreview(null)} title="结束预览，显示真实状态" aria-label="返回实时状态"><X size={17}/></button>:<div className={'signal signal-'+phase} aria-hidden="true">{Array.from({length:9},(_,i)=><i key={i} style={{'--n':i,'--h':`${[6,10,18,12,24,16,9,13,6][i]}px`}}/>)}</div>}
     </div>
     {controls && <div className="human-controls">{controls}</div>}

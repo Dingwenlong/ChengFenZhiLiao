@@ -20,9 +20,10 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
   const call = s.active;
   if (!call) return null;
   const notice=call.purpose==='notice';
+  const gemini=call.inference_provider==='gemini_live';
   const modelName=s.article_demo_enabled?'本机模拟':'火山方舟 DeepSeek-V4.1-Flash';
-  const rtc=call.audio_transport==='rtc';
-  const audioReady=!rtc||Boolean(call.rtc_consent_at);
+  const rtc=!gemini&&call.audio_transport==='rtc';
+  const audioReady=gemini?Boolean(call.gemini_consent_at):!rtc||Boolean(call.rtc_consent_at);
   const disconnected=call.phone_state==='disconnected';
   const ending=Boolean(call.phone_hangup_pending);
   const attention=phoneAttention(call);
@@ -55,10 +56,14 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
         ...(call.voice_provider==='fish'?[{key:'fish',type:'checkbox',label:'允许 Fish Audio 合成本通语音',note:'告知客户，实际播报的文字（含本次通知的专属字段）会发送至 Fish Audio。'}]:[]),
         ...(!s.article_demo_enabled?[{key:'arkAnalysis',type:'checkbox',label:'允许通话结束后由方舟 DeepSeek 分析本通转写文字',initial:!!call.ark_analysis_consent_at}]:[]),
         ...(rtc?[{key:'rtc',type:'checkbox',label:'允许火山 RTC 实时传输本通双方语音',initial:!!call.rtc_consent_at}]:[]),
+        gemini?{key:'gemini',type:'checkbox',label:'允许 Google Gemini 4 Live 处理本通原始来话音频和文章标准段落并实时回答',
+          note:'客户专属字段由本机填入并播报。',required:true,initial:!!call.gemini_consent_at&&!!call.article_authorized}:
         {key:'article',type:'checkbox',label:'允许使用'+modelName+'回答文章问题',initial:!!call.article_authorized,
           note:s.article_demo_enabled?'本次文章演练在本机完成。':'必要问句和文章标准段落将交给火山方舟，专属字段在本机替换。'},
       ],
-      confirm: '登记同意',submit:v=>currentCall('consent',{article_authorized:!!v.article,rtc_authorized:!!v.rtc,ark_analysis_authorized:!!v.arkAnalysis,fish_authorized:!!v.fish}),
+      confirm: '登记同意',submit:v=>currentCall('consent',{
+        ...(gemini?{article_authorized:!!v.gemini,gemini_authorized:!!v.gemini}:{article_authorized:!!v.article}),
+        rtc_authorized:!!v.rtc,ark_analysis_authorized:!!v.arkAnalysis,fish_authorized:!!v.fish}),
     });
   }
 
@@ -107,7 +112,8 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
         {!s.article_demo_enabled&&<Btn icon={Mic} disabled={!s.recording && Boolean(call.recording)} onClick={() => act(() => currentCall(s.recording ? 'record_stop' : 'record_start'))}>{s.recording ? '停止录音' : '开始录音'}</Btn>}
         {s.single_auto?.active||s.bot?<Btn icon={Phone} kind="primary" onClick={()=>act(()=>currentCall('handoff'),'AI 已停止，请坐席在当前通话中接手。')}>人工接手</Btn>:<>
           <Btn icon={AudioLines} kind="primary" disabled={!call.connected_at||!call.article_authorized||!audioReady} onClick={()=>act(()=>currentCall('bot_start'))}>开始文章对话</Btn>
-          {!call.article_authorized&&<Btn kind="quiet" onClick={confirmConsent}>补充文字模型授权</Btn>}
+          {gemini&&(!audioReady||!call.article_authorized)&&<Btn kind="quiet" onClick={confirmConsent}>补充 Gemini 语音授权</Btn>}
+          {!gemini&&!call.article_authorized&&<Btn kind="quiet" onClick={confirmConsent}>补充文字模型授权</Btn>}
         </>}
         {rtc&&!audioReady&&<Btn kind="quiet" onClick={confirmConsent}>补充 RTC 语音授权</Btn>}
         {call.voice_provider==='fish'&&!call.fish_consent_at&&<Btn kind="quiet" onClick={confirmConsent}>补充 Fish Audio 授权</Btn>}

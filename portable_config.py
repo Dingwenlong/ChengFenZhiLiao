@@ -11,6 +11,7 @@ import voices
 FILENAME = '成分知了配置.json'
 SECRETS = frozenset(('rtc_app_key', 'ark_key', 'key', 'fish_key'))
 _CHOICES = {
+    'dialogue_provider': ('ark', 'gemini_live'),
     'audio_transport': ('rtc', 'local'),
     'asr_provider': ('local', 'dashscope'),
     'voice_provider': voices.PROVIDERS,
@@ -120,7 +121,7 @@ def write_template(destination):
     """Create a distributable template. Never copy environment credentials or overwrite an owner file."""
     values = dict(caller_name='', audio_transport='rtc', rtc_app_id='', rtc_app_key='', rtc_budget=10000,
                   ark_key='', key='', workspace_id='', fish_key='',
-                  asr_provider='local', voice_provider='local',
+                  dialogue_provider='ark', asr_provider='local', voice_provider='local',
                   voice_id=voices.DEFAULT, input_device='', output_device='', caller_device='',
                   agent_device='', auto_analyze=False)
     with Path(destination).open('xb') as f:
