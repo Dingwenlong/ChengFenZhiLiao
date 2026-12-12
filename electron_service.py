@@ -77,9 +77,16 @@ def local_import_path(raw):
     return Path(raw)
 
 
+# A crash or forced shutdown must not turn unfinished local recognition into
+# permission to upload a recording. Only a completed review restores the grant.
+_POST_REVIEW_PENDING = -1
+
+
 def post_consent_error(call,kind):
     if not call['recording_consent'] or call['outcome']=='active':
         return '需要已结束且同意云处理的通话。'
+    if call['automated_post']==_POST_REVIEW_PENDING:
+        return '末轮来话的授权复核未通过，已暂停本通事后云处理。'
     # A NULL scope is the historical seat-confirmed grant. Automated grants
     # must include the post-call purpose and retain the customer's response.
     if call['automated_post'] is not None or call['automated_record'] is not None or call['automated_consent_quote']:
@@ -147,6 +154,7 @@ class Service:
         self.demo_pending = False
         self.disposition = None
         self.pending_consent_review = None
+        self.post_reviews = {}
         self.lock = threading.RLock()
         self.jobs = queue.Queue(maxsize=10)
         self.processing = set()
@@ -732,6 +740,8 @@ class Service:
         if not self.db.can_stream(ident,cid): raise ValueError('请先核对营销许可并登记本次 AI 与云处理同意。')
         live=call['inference_provider']=='gemini_live'
         if live:
+            if call['automated_post']==_POST_REVIEW_PENDING:
+                raise ValueError('本通仍需核实客户的处理意愿，请人工接手。')
             if self.demo_model or not call['gemini_consent_at'] or call['audio_transport']!='local':
                 raise ValueError('请核对本通 Google Gemini 语音授权和本机音频端点。')
             gemini_live.preflight(self.config['gemini_key'])
@@ -805,7 +815,7 @@ class Service:
             review=needs_consent_review(phrase)
             if not (opt_out or withdraw or review):return False
             with self.lock:
-                if not disconnected() and (self.active!=ident or self.voice_token is not token):return False
+                if not disconnected() and (self.active!=ident or self.voice_token is not token):return live
                 if review:
                     if self.active==ident:
                         self.pending_consent_review=ident
@@ -863,6 +873,9 @@ class Service:
         options=(dict(api_key=self.config['gemini_key'],paragraphs=dialogue._payload('')['paragraphs'])
                  if live else dict(key=self.config['key'],workspace_id=self.config['workspace_id'],
                                    render_voice=render_voice,asr_provider=self.config['asr_provider'],rtc=rtc))
+        review_post=live and call['automated_post']!=0
+        if review_post:
+            options['on_review']=lambda clear:self._complete_post_review(ident,call['automated_post'],clear)
         agent=gemini_live.GeminiAgent if live else GuidedAgent
         bot=agent(self.config['input_id'],self.config['output_id'],status,**options,
                         get_initial=dialogue.initial,get_reply=reply,
@@ -872,8 +885,14 @@ class Service:
                         on_interrupted=dialogue.interrupted,
                         on_captured_request=captured_request,disconnected=disconnected)
         self.voice_token=token;self.rtc_session=rtc
-        try: bot.start()
+        try:
+            if review_post:
+                with self.db._db(write=True) as db:
+                    db.execute('UPDATE calls SET automated_post=? WHERE id=?',(_POST_REVIEW_PENDING,ident))
+                self.post_reviews[ident]=False
+            bot.start()
         except Exception:
+            if review_post:self._complete_post_review(ident,call['automated_post'],True)
             self.voice_token=self.rtc_session=None
             self._end_dialogue()
             self.db.log('error','AI 会话未能启动，请核对设备与配置。',ident,cid)
@@ -987,10 +1006,29 @@ class Service:
         if self.pending_consent_review==ident:
             self.pending_consent_review=None
             return True
-        if (self.config['auto_analyze'] if auto_analyze is None else auto_analyze) and call['recording'] and not post_consent_error(call,'both'):
-            try: self.op_process(ident,'both')
-            except (RuntimeError, ValueError) as exc: self.notify('status',f'通话已保存，云端处理未开始。{exc}')
+        if (self.config['auto_analyze'] if auto_analyze is None else auto_analyze) and call['recording']:
+            if ident in self.post_reviews:
+                self.post_reviews[ident]=True
+            elif not post_consent_error(call,'both'):
+                self._auto_post(ident)
         return True
+
+    def _complete_post_review(self,ident,grant,clear):
+        with self.lock:
+            if self.closed:return
+            resume=self.post_reviews.pop(ident,False)
+            if not clear:
+                self.db.log('permission','末轮来话需人工核对，已暂停本通事后云处理。',ident)
+                return
+            with self.db._db(write=True) as db:
+                restored=db.execute("""UPDATE calls SET automated_post=? WHERE id=? AND automated_post=?
+                    AND recording_consent=1 AND gemini_consent_at IS NOT NULL""",
+                    (grant,ident,_POST_REVIEW_PENDING)).rowcount
+            if restored and resume:self._auto_post(ident)
+
+    def _auto_post(self,ident):
+        try:self.op_process(ident,'both')
+        except (RuntimeError,ValueError) as exc:self.notify('status',f'通话已保存，云端处理未开始。{exc}')
 
     def op_call_detail(self,call_id):
         ident=positive(call_id)

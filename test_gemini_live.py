@@ -76,13 +76,13 @@ class LiveCallTests(unittest.TestCase):
         self.events = []
         self.s.notify = lambda event, message: self.events.append((event, message))
 
-    def start(self, *, yes=True):
+    def start(self, *, yes=True, record=False):
         c = self.case
         article = self.s.op_article_publish('随行杯', '这是{{姓名}}的随行杯。\n'+ANSWER+'\n标准价为98元。', 'product')
         result = self.s.op_article_check(article['id'], [dict(contact_id=1, params={'姓名':'虚构姓名'})])
         self.assertTrue(result['token'], result['issues'])
         c.ask.side_effect = lambda *args: ('yes','我同意本次通话') if yes else ('no','我拒绝')
-        self.s.call('unattended_start', dict(article_token=result['token'], caller_name='测试门店'))
+        self.s.call('unattended_start', dict(article_token=result['token'], caller_name='测试门店', record_calls=record))
         c.wait(lambda: c.watches and c.watches[0].dispatched_once.is_set())
         self.connect.assert_not_called()
         self.watch = c.watches[0]
@@ -95,6 +95,72 @@ class LiveCallTests(unittest.TestCase):
 
     def turns(self):
         return self.s.op_call_detail(self.ident)['article']['turns']
+
+    def recorded_call(self, last_words, *, interrupt=False):
+        c = self.case
+        c.stack.enter_context(patch('electron_service._ffmpeg'))
+        c.recorder.side_effect = None
+        recording = self.s.record_dir / 'synthetic.wav'
+        recording.write_bytes(b'RIFF')
+        c.recorder.return_value.stop.return_value = recording
+        self.transcribe = c.stack.enter_context(patch('electron_service.transcribe', return_value='模拟转写'))
+        self.analyze = c.stack.enter_context(patch('electron_service.analyze', return_value={}))
+        self.s.call('settings', dict(caller_device='test-in', agent_device='test-out', auto_analyze=True,
+                                     key='test-asr', ark_key='test-analysis'))
+        pending, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def local_review(pcm):
+            pending.set()
+            if not release.wait(8):
+                raise TimeoutError
+            return last_words
+
+        c.stack.enter_context(patch('guided_voice.load_recognizer', return_value=local_review))
+        self.start(record=True)
+        self.peer.response = []
+        self.audio.remote_utterance()
+        self.assertTrue(pending.wait(3))
+        if interrupt:
+            self.s.call('shutdown', {'force': True})
+        else:
+            self.watch.report('ended')
+        c.wait(lambda: self.s.db.get_call(self.ident)['ended_at'])
+        return release
+
+    def test_late_withdrawal_blocks_automatic_manual_and_queued_uploads(self):
+        release = self.recorded_call('我撤回本次通话授权')
+        for kind in ('asr', 'facts', 'both'):
+            with self.assertRaisesRegex(ValueError, '复核'):
+                self.s.call('process', dict(call_id=self.ident, kind=kind))
+        self.s.jobs.put((self.ident, 'both', 'fake', '', 'fake'))
+        self.s.jobs.join()
+        self.transcribe.assert_not_called()
+        self.analyze.assert_not_called()
+        release.set()
+        self.case.wait(lambda: not self.s.db.get_call(self.ident)['recording_consent'])
+        self.assertFalse(self.s.db.get_call(self.ident)['recording'])
+        self.transcribe.assert_not_called()
+
+    def test_normal_last_utterance_resumes_authorized_analysis_once(self):
+        release = self.recorded_call(QUESTION)
+        self.transcribe.assert_not_called()
+        release.set()
+        self.case.wait(lambda: self.analyze.called)
+        self.s.jobs.join()
+        self.transcribe.assert_called_once()
+        self.analyze.assert_called_once()
+        self.assertEqual(self.s.db.get_call(self.ident)['automated_post'], 1)
+
+    def test_interrupted_call_without_finished_review_stays_blocked_after_restart(self):
+        release = self.recorded_call(QUESTION, interrupt=True)
+        release.set()
+        reopened = test_auto_calls.Service(self.s.folder)
+        self.addCleanup(reopened.op_shutdown, True)
+        self.assertEqual(reopened.db.get_call(self.ident)['outcome'], 'interrupted')
+        with self.assertRaisesRegex(ValueError, '复核'):
+            reopened.call('process', dict(call_id=self.ident, kind='asr'))
+        self.transcribe.assert_not_called()
 
     def test_streaming_peer_receives_only_templates_and_plays_checked_audio(self):
         self.start()

@@ -235,7 +235,7 @@ class SimulationSession(_LiveProtocol):
 
 class GeminiAgent(GuidedAgent, _LiveProtocol):
     """Reuse the device, interruption, authorization and playback audit gates."""
-    def __init__(self, source, sink, on_status, *, api_key, paragraphs, **callbacks):
+    def __init__(self, source, sink, on_status, *, api_key, paragraphs, on_review=None, **callbacks):
         super().__init__(source, sink, on_status, asr_provider='local',
                          render_voice=self._render, **callbacks)
         self.api_key = api_key
@@ -243,6 +243,7 @@ class GeminiAgent(GuidedAgent, _LiveProtocol):
         self.frames = queue.Queue(maxsize=160)
         self.input_finished = threading.Event()
         self.review_failed = threading.Event()
+        self.on_review = on_review
         self.reply_audio = None
 
     def _customer_frame(self, pcm):
@@ -314,6 +315,7 @@ class GeminiAgent(GuidedAgent, _LiveProtocol):
             if not self._check_active():
                 return
             if self.on_captured_request(response.question):
+                self.review_failed.set()
                 raise RuntimeError('已收到停联或撤回请求。')
             if self.ended.is_set() or generation != self.vad.generation:
                 continue
@@ -356,5 +358,8 @@ class GeminiAgent(GuidedAgent, _LiveProtocol):
             self.api_key = self.reply_audio = None
             self.stop()
             monitor.join(timeout=1)
+            if self.on_review:
+                self.on_review(not (monitor.is_alive() or self.review_failed.is_set() or self.audio_error
+                                    or self.vad.speech is not None))
             if failed or self.audio_error or self.review_failed.is_set():
                 self.on_handoff('Gemini 实时语音已停止，请人工核对本通。')
