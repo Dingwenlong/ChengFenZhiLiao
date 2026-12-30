@@ -18,7 +18,7 @@ class AssistantProfileTests(unittest.TestCase):
         self.book = ArticleBook(self.store)
         self.profiles = AssistantProfiles(self.store, self.book)
         self.primary = self.book.publish('随行杯', '杯盖带提绳。\n标准价199元。', 'product')
-        self.extra = self.book.publish('杯身保养', '杯身材质为不锈钢。\n其他型号标准价89元。', 'product')
+        self.extra = self.book.publish('杯身保养', '# 随行杯\n杯身材质为不锈钢。\n其他型号标准价89元。', 'product')
         self.notice = self.book.publish('到店提醒', '您预约的时间是{{时间}}，地点是{{地点}}。', 'notice')
 
     def save(self, articles=(), **overrides):
@@ -87,7 +87,7 @@ class AssistantProfileTests(unittest.TestCase):
         Crm(self.store)
         tasks = TaskCenter(self.store, self.book, self.profiles)
         self.store._import_rows(iter([['姓名','手机号'],['模拟客户','13800000001']]), '模拟名单')
-        self.store.set_permission(1, 'allowed', '测试许可')
+        self.store.set_permission(1, 'allowed', '测试许可', 'both')
         assistant = self.save([self.primary, self.extra])
         task = tasks.save('测试任务', self.primary['id'], 1, [{'contact_id':1}], 'ark',
                           assistant_id=assistant['id'], goal='了解使用情况\n确认是否需要回电', caller_name='测试门店')
@@ -107,7 +107,7 @@ class AssistantProfileTests(unittest.TestCase):
         first = self.start(profile)
         plan = first.initial()
         self.assertTrue(first.authorize(plan))
-        revised = self.book.publish('新版', '杯身材质为玻璃。', 'product', self.extra['id'], 1)
+        revised = self.book.publish('新版', '# 随行杯\n杯身材质为玻璃。', 'product', self.extra['id'], 1)
         self.assertFalse(self.profiles.current(original))
         self.assertFalse(first.still_current(plan))
         self.assertFalse(first.completed(plan))
@@ -143,7 +143,8 @@ class AssistantProfileTests(unittest.TestCase):
         plan = d.reply('杯身材质是什么？')
         self.assertEqual(plan['text'],'杯身材质为不锈钢。')
         self.assertEqual(plan['citations'], [dict(article_id=self.extra['id'],title='杯身保养',version=1,
-                                                   paragraph=1,text='杯身材质为不锈钢。')])
+                                                   paragraph=n,text=text)
+                                             for n,text in [(1,'# 随行杯'),(2,'杯身材质为不锈钢。')]])
         self.assertTrue(d.authorize(plan))
         self.assertTrue(d.completed(plan))
         self.assertEqual(d.reply('再说一遍')['citations'], plan['citations'])

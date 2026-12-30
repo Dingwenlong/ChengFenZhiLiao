@@ -13,8 +13,9 @@ import DeviceSettings from './settings';
 import WindowControls from './titlebar';
 import LiveHome from './live-home';
 import SimCall from './sim-call';
-import CallControls,{phoneAttention} from './call-controls';
+import CallControls,{phoneAttention,TakeoverBanner} from './call-controls';
 import BrandMark from './brand-mark';
+import {DispatchAlert} from './dispatch-review';
 import './styles.css';
 import './window.css';
 
@@ -111,7 +112,7 @@ function App(){
  function dialog(spec){setModal({...spec,submit:async v=>{try{await spec.submit(v);await refresh()}catch(e){await refresh().catch(()=>{});throw Error(readError(e))}}})}
  function importContacts(){return act(async()=>{
    const result=await window.desk.importFile('contacts');
-   if(result)notify(`新增 ${result.added} 位客户，重复 ${result.duplicate} 条，无效 ${result.invalid} 条。`);
+   if(result)notify(`新增 ${result.added} 位客户待核实许可，重复 ${result.duplicate} 条，无效 ${result.invalid} 条。`);
  })}
  function saveContactTemplate(){return act(async()=>{if(await window.desk.saveTemplate('contacts'))notify('模板已保存。')})}
  function showContactHistory(row){setTarget({});setHistoryContact({id:row.id,name:row.name||'客户'});setPage('archive')}
@@ -155,11 +156,14 @@ function App(){
      <div className="app-utilities">{utilities.map(link)}</div>
      <WindowControls onError={windowError}/>
    </header>
-   {s?.active&&persistent?.callId===s.active.id&&<div className="handoff" role="alert">
+   {s?.active?.handoff_remaining>0&&!phoneAttention(s.active)
+     ? <TakeoverBanner key={s.active.id} call={s.active} act={act}/>
+     : s?.active&&!s.active.phone_hangup_pending&&persistent?.callId===s.active.id&&<div className="handoff" role="alert">
      <Headset size={16}/>{persistent.message}
      {page!=='live'&&<button className="back-to-call" onClick={()=>navigate('live')}>回到现场</button>}
      <button aria-label="关闭接手通知" onClick={()=>setPersistent(null)}><X size={15}/></button>
    </div>}
+   {!problem&&s?.dispatch_review&&<DispatchAlert row={s.dispatch_review} dialog={dialog}/>}
    {workspace()}
    {modal&&<FormDialog spec={modal} close={()=>setModal(null)}/>}
    {toast&&<div role={toast.bad?'alert':'status'} className={'toast '+(toast.bad?'bad':'')}>

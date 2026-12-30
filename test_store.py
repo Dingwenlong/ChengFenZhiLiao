@@ -26,14 +26,14 @@ class CallStoreTests(unittest.TestCase):
 
     def begin(self, task, store=None):
         qid, contact, phone, purpose, revision = task
-        return (store or self.store).start_call(qid, revision=revision, expected_target=(contact,phone,purpose))
+        return (store or self.store).start_call(qid, scope_checked=True, revision=revision, expected_target=(contact,phone,purpose))
 
     def add_numbers(self, count):
         path = self.root / "contacts.csv"
         path.write_text("姓名,手机号\n" + "".join(f"客户{i},138{i:08}\n" for i in range(count)), encoding="utf-8-sig")
         self.store.import_file(path)
         for c in self.store.contacts():
-            self.store.set_permission(c["id"], "allowed", "测试客户同意服务回电")
+            self.store.set_permission(c["id"], "allowed", "测试客户同意服务回电", 'both')
 
     def test_connection_settings_and_lookup_indexes_survive_reopen(self):
         for store in (self.store, Store(self.store.root)):
@@ -91,7 +91,7 @@ class CallStoreTests(unittest.TestCase):
         for provider, transport, voice in [('gemini_live','rtc','gemini_live'), ('gemini_live','local','fish'),
                                            ('gemini_live','local','local'), ('ark','local','gemini_live')]:
             with self.subTest(provider=provider, transport=transport, voice=voice), self.assertRaises(ValueError):
-                self.store.start_call(qid, revision=revision, expected_target=(contact,number,purpose),
+                self.store.start_call(qid, scope_checked=True, revision=revision, expected_target=(contact,number,purpose),
                                       inference_provider=provider, audio_transport=transport, voice=('test',voice,''))
         self.assertEqual(self.store.calls(), [])
         cid = self.begin(task)
@@ -105,7 +105,7 @@ class CallStoreTests(unittest.TestCase):
     def test_gemini_requires_distinct_voice_and_article_consent_and_revokes_both(self):
         self.add_numbers(1)
         (qid, contact, number, purpose, revision), = self.tasks([1])
-        cid = self.store.start_call(qid, revision=revision, expected_target=(contact,number,purpose),
+        cid = self.store.start_call(qid, scope_checked=True, revision=revision, expected_target=(contact,number,purpose),
                                     inference_provider='gemini_live', audio_transport='local',
                                     voice=('test','gemini_live','test-voice'))
         grant = dict(article_authorized=True, gemini_authorized=True)
@@ -135,13 +135,15 @@ class CallStoreTests(unittest.TestCase):
         for field in ('article_consent_at', 'gemini_consent_at', 'ark_analysis_consent_at'):
             self.assertIsNone(call[field])
 
-    def test_import_defaults_to_allowed_and_reimport_respects_dnc(self):
+    def test_import_defaults_to_pending_and_reimport_respects_dnc(self):
         path = self.root / "input.csv"
         path.write_bytes(("手机号,姓名,同意\n+86 138-1234-5678,王,是\n"
                           "１３８１２３４５６７８,其他名字,是\n1e10,异常,是\n").encode("gb18030"))
         self.assertEqual(self.store.import_file(path), {"added":1,"duplicate":1,"invalid":1})
         c, = self.store.contacts()
-        self.assertEqual((c["name"], c["permission"]), ("王","allowed"))
+        self.assertEqual((c["name"], c["permission"]), ("王","pending"))
+        self.assertIsNone(self.runs.check(self.article['id'], [dict(contact_id=c['id'],params={})])['token'])
+        self.store.set_permission(c['id'],'allowed','受测营销许可','product')
         self.assertIsNotNone(self.runs.check(self.article['id'], [dict(contact_id=c['id'],params={})])['token'])
         task, = self.tasks([c['id']])
         self.store.set_permission(c["id"], "blocked", "客户撤回")
@@ -171,7 +173,7 @@ class CallStoreTests(unittest.TestCase):
             self.begin(first)
         two = self.begin(second)
         self.assertEqual(self.store.recover_interrupted(), 1)
-        self.assertEqual(self.store.get_call(two)["outcome"], "interrupted")
+        self.assertEqual(self.store.get_call(two)["outcome"], "dispatch_pending")
 
     def test_contact_date_search_preserves_roster_history_and_never_enqueues(self):
         self.add_numbers(4)

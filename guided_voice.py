@@ -146,6 +146,14 @@ class TurnDetector:
         self.voiced = 0
         return self.generation, completed
 
+    def finish(self):
+        """Run only after the audio source closes, never pad a cut-off turn as silence."""
+        if self.speech is None:
+            return None
+        tail = bytes(self.speech)
+        self.speech = None
+        return tail
+
 
 class GuidedAgent:
     """All worker callbacks must be thread-safe. The caller owns consent/evidence in its database.
@@ -160,7 +168,7 @@ class GuidedAgent:
                  *, get_initial, get_reply, authorize, can_process, on_decline=None,
                  still_current=None, on_handoff=None, on_phase=None, on_played=None, render_voice=None,
                  asr_provider='dashscope', rtc=None, on_interrupted=None,
-                 on_captured_request=None, disconnected=None):
+                 on_captured_request=None, disconnected=None, on_review=None):
         self.source = caller_input_id
         self.sink = reply_output_id
         self.on_status = on_status
@@ -179,6 +187,11 @@ class GuidedAgent:
         self.on_played = on_played
         self.on_interrupted = on_interrupted
         self.on_captured_request = on_captured_request
+        self.on_review = on_review
+        self.review_failed = threading.Event()
+        self.recognizing = None
+        self.local_vad = TurnDetector() if rtc else None
+        self.local_last = None
         self.disconnected = disconnected or (lambda: False)
         self.render_voice = render_voice
         self.ended = threading.Event()
@@ -226,6 +239,9 @@ class GuidedAgent:
                 raise RuntimeError('客户输入发生丢音。')
             pcm=_asr_frame(data,self.input_rate)
             if self.rtc:
+                # The phone can hang up before RTC echoes its final input frames.
+                local_turn = self.local_vad.feed(pcm)
+                if local_turn:self.local_last = local_turn[1]
                 if self.rtc.ready.is_set():self.rtc.publish_customer(pcm)
             else:self._customer_frame(pcm)
         except (queue.Full, RuntimeError) as exc:
@@ -255,11 +271,15 @@ class GuidedAgent:
             try:
                 value = function(*args)
             except Exception as exc:
+                if captured:self.review_failed.set()
                 result.put((False, exc))
             else:
+                if captured and not value:self.review_failed.set()
                 result.put((True, value))
 
-        threading.Thread(target=work, daemon=True).start()
+        worker = threading.Thread(target=work, daemon=True)
+        if captured:self.recognizing = worker
+        worker.start()
         while not self.ended.is_set():
             if self.rtc:self.rtc.check()
             try:
@@ -275,7 +295,7 @@ class GuidedAgent:
 
     def _recognize_turn(self, recognize, pcm):
         if self.ended.is_set() or not self.can_process():
-            if not self.disconnected() or not self.on_captured_request:
+            if not self.on_captured_request:
                 return None
             # Only local ASR may start after hangup.
             if self.asr_provider != 'local':
@@ -284,6 +304,32 @@ class GuidedAgent:
         if text and self.on_captured_request and self.on_captured_request(text):
             raise RuntimeError('客户要求停止联系或撤回处理同意。')
         return text
+
+    def _review_last_turns(self, recognize):
+        """Close the post-call gate only after the in-flight and buffered turns settle."""
+        if self.recognizing:
+            self.recognizing.join(timeout=2)
+            if self.recognizing.is_alive():self.review_failed.set()
+        buffered = []
+        while not self.turns.empty():
+            buffered.append(self.turns.get_nowait()[1])
+        # Keep a cut-off turn blocked even if the recognizer returns ordinary
+        # words. Its missing ending might have changed the customer's intent.
+        tail = self.vad.finish()
+        if self.local_vad:
+            if self.local_last:buffered.append(self.local_last)
+            tail = self.local_vad.finish() or tail
+        if tail:
+            self.review_failed.set()
+            buffered.append(tail)
+        for pcm in buffered:
+            try:
+                if not self._recognize_turn(recognize, pcm):
+                    self.review_failed.set()
+            except Exception:
+                self.review_failed.set()
+        if self.on_review:
+            self.on_review(not (self.review_failed.is_set() or self.audio_error))
 
     def _speak(self, output, plan, generation):
         if not self._check_active():
@@ -396,16 +442,9 @@ class GuidedAgent:
                 message = f'请人工接手。{reason}'
         finally:
             self.stop()
-            # The streams have closed. Inspect complete turns queued before the
-            # disconnect, without dispatching replies or opening another device.
-            if self.disconnected() and self.on_captured_request:
-                while not self.turns.empty():
-                    _, pcm = self.turns.get_nowait()
-                    try:
-                        self._recognize_turn(recognize, pcm)
-                    except Exception as exc:
-                        self.on_status(str(exc) if isinstance(exc, RuntimeError) else '断开前的来话未能完成本机识别。')
             notice = '请人工接手。' + self.audio_error if self.audio_error else message
             if self.on_handoff and notice.startswith('请人工接手。'):
                 self.on_handoff(notice)
             self.on_status(notice)
+            if self.on_captured_request or self.on_review:
+                self._review_last_turns(recognize)

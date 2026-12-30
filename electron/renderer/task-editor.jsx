@@ -142,6 +142,7 @@ export function Recipients({task,article,contacts,edit,importRows,importReport,n
   },[crm]);
   const [onlySelected,filter]=useState(false);
   const [number,setPage]=useState(1);
+  const permitted=row=>row.permission==='allowed'&&(!article||!row.contact_scope||['both',article.purpose].includes(row.contact_scope));
   const picked=useMemo(()=>new Map(task.recipients.map(row=>[row.contact_id,row])),[task.recipients]);
   const rows=useMemo(()=>{
     const people=new Map(contacts.map(row=>[row.id,{...row,contact_id:row.id}]));
@@ -151,9 +152,9 @@ export function Recipients({task,article,contacts,edit,importRows,importReport,n
       const profile=profiles.get(row.contact_id);
       return (!intent||profile?.intent===intent)&&
         (matchesCustomer(row,query)||profile?.tags?.some(tag=>tag.toLowerCase().includes(term)))&&
-        (picked.has(row.contact_id)||(!onlySelected&&row.permission==='allowed'));
+        (picked.has(row.contact_id)||(!onlySelected&&permitted(row)));
     });
-  },[picked,contacts,onlySelected,query,intent,profiles]);
+  },[picked,contacts,onlySelected,query,intent,profiles,article]);
   const size=20;
   const page=Math.min(number,Math.max(1,Math.ceil(rows.length/size)));
   const visible=rows.slice((page-1)*size,page*size);
@@ -163,7 +164,7 @@ export function Recipients({task,article,contacts,edit,importRows,importReport,n
     const next=new Map(picked);
     for(const row of targets){
       if(!select)next.delete(row.contact_id);
-      else if(!next.has(row.contact_id)&&row.permission==='allowed'){
+      else if(!next.has(row.contact_id)&&permitted(row)){
         const params=fields.includes('姓名')&&row.name?{'姓名':row.name}:{};
         next.set(row.contact_id,{...row,status:'pending',params});
       }
@@ -183,7 +184,7 @@ export function Recipients({task,article,contacts,edit,importRows,importReport,n
       <strong>已选 {picked.size} / {limit} 人</strong>
       <Btn icon={FileUp} onClick={importRows} disabled={!canImport} title={canImport?'导入 CSV 或 XLSX 名单':'请先结束通话和批次'}>批量导入</Btn>
     </div>
-    <p className="task-note">CSV 或 XLSX 表头为 <b>{[...new Set(['姓名','手机号',...fields])].join('、')}</b>。手机号必填，姓名选填。请仅导入已获联系许可的客户。导入会写入客户库，已填写的字段会保留。</p>
+    <p className="task-note">CSV 或 XLSX 表头为 <b>{[...new Set(['姓名','手机号',...fields])].join('、')}</b>。手机号必填，姓名选填。导入将写入客户库，新增号码需在客户资料核实许可后才可拨打。</p>
     {importReport&&<p role="status" className="task-import">{importReport}</p>}
     <div className="task-roster-head">
       <SearchBox v={query} set={text=>{setQuery(text);setPage(1);}} placeholder={crm?'搜索姓名、号码或标签':'搜索姓名或手机号'}/>
@@ -203,7 +204,10 @@ export function Recipients({task,article,contacts,edit,importRows,importReport,n
           aria-label={'选择 '+customerLabel(row)} onChange={e=>toggle([row],e.target.checked)}/>
           <b>{row.name||'未填写姓名'}</b><span>{mask(row.phone)}</span>
           {!!profiles.get(row.contact_id)?.tags?.length&&<small>{profiles.get(row.contact_id).tags.slice(0,2).join(' · ')}</small>}
-          {row.permission&&row.permission!=='allowed'&&<strong>联系许可已失效，请移除</strong>}
+          {row.permission==='pending'&&<strong>待核实许可</strong>}
+          {row.permission==='blocked'&&<strong>已停止联系，请移除</strong>}
+          {row.permission==='allowed'&&row.contact_scope&&article&&
+            ![article.purpose,'both'].includes(row.contact_scope)&&<strong>许可不含本次用途</strong>}
         </label>
         {selected&&!!fields.length&&<div className="task-fields">{fields.map(field=>
           <Field key={field} label={field}>

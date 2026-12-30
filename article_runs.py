@@ -5,6 +5,8 @@ import secrets
 from datetime import date
 
 from article_book import inspect_article
+from article_dialogue import ArticleDialogue
+from contact_permissions import covers, PERSON
 from store import _now
 
 
@@ -55,9 +57,6 @@ def task_signature(article_id, version, person, params):
     return digest([article_id, version, list(person), params])
 
 
-PERSON = 'SELECT id,name,phone,permission,evidence,permission_updated_at FROM contacts'
-
-
 def current_task(db, qid, revision):
     row = db.execute("""SELECT q.*,v.purpose AS version_purpose,a.enabled,a.current_version
         FROM daily_queue q JOIN articles a ON a.id=q.article_id JOIN article_versions v
@@ -65,7 +64,7 @@ def current_task(db, qid, revision):
     if not row or not row['enabled'] or row['article_version'] != row['current_version'] or row['purpose'] != row['version_purpose']:
         return False
     person = db.execute(PERSON+' WHERE id=?', (row['contact_id'],)).fetchone()
-    if not person or person['permission'] != 'allowed':
+    if not covers(person, row['purpose']):
         return False
     actual = task_signature(row['article_id'], row['article_version'], person, json.loads(row['params_json']))
     return actual == row['article_basis'] == revision
@@ -87,6 +86,8 @@ class ArticleRuns:
                 LEFT JOIN task_runs r ON r.batch_id=q.article_batch_id WHERE q.day=? AND q.article_id=?''',(day,article_id))}
             result = []
             for p in people:
+                if not covers(p, article['purpose']):
+                    continue
                 prior = existing.get(p['id'])
                 if prior and (prior['status'] != 'queued' or prior['task_id'] is not None):
                     continue
@@ -107,6 +108,7 @@ class ArticleRuns:
             block('本批名单','请选择 1 至 300 位客户。','调整本批名单。')
             return issues, [], ''
         checked, fingerprints, seen = [], [], set()
+        notice_checks = {}
         existing = {r[0] for r in db.execute("SELECT DISTINCT contact_id FROM daily_queue WHERE day=? AND (article_id IS NOT NULL OR status <> 'queued')",(day,))}
         for item in recipients:
             cid = item.get('contact_id') if isinstance(item,dict) else None
@@ -115,8 +117,9 @@ class ArticleRuns:
                 continue
             seen.add(cid)
             person = db.execute(PERSON+' WHERE id=?',(cid,)).fetchone()
-            if not person or person['permission'] != 'allowed':
-                block('本批名单','有客户已停止联系。','刷新名单后重试。')
+            if not covers(person, article['purpose']):
+                block((person['name'] or '尾号 '+person['phone'][-4:]) if person else '本批名单',
+                      '客户未许可本次用途或已停止联系。','请到客户资料核实许可范围，或移除此客户。')
                 continue
             name = person['name'] or '尾号 '+person['phone'][-4:]
             values = item.get('params',{})
@@ -130,6 +133,17 @@ class ArticleRuns:
                     block(name,'缺少或无效的客户字段：'+k,'填写本客户的'+k+'。')
                 else:
                     params[k] = value.strip()
+            if article['purpose']=='notice' and len(params)==len(article['fields']):
+                key = tuple(params.items())
+                if key not in notice_checks:
+                    try:
+                        opening = ArticleDialogue(article,params).initial()
+                        # Reserve room for the optional assistant greeting and follow-up.
+                        notice_checks[key] = opening.get('notice_delivery') and len(opening['text']) <= 1950
+                    except ValueError:
+                        notice_checks[key] = False
+                if not notice_checks[key]:
+                    block(name,'通知必播部分无法完整播出。','请检查有效期和必播内容，替换字段后连同标题、开场控制在 1950 字以内。')
             prior = db.execute('''SELECT q.id,q.status,q.article_basis,q.params_json,r.task_id FROM daily_queue q
                                LEFT JOIN task_runs r ON r.batch_id=q.article_batch_id
                                WHERE q.day=? AND q.contact_id=? AND q.article_id=?''',
@@ -195,7 +209,8 @@ class ArticleRuns:
 
     def detail(self, db, call_id):
         row = db.execute("""SELECT v.title,v.version,v.body,v.source,v.purpose,q.article_basis,
-            n.suggested_quote,n.confirmed_quote,n.confirmed_at,n.follow_up FROM calls c
+            n.suggested_quote,n.confirmed_quote,n.confirmed_at,n.follow_up,
+            n.played_at,n.manual_delivery_at,n.delivery_mode FROM calls c
             JOIN daily_queue q ON c.queue_id=q.id JOIN article_versions v
             ON q.article_id=v.article_id AND v.version=q.article_version
             LEFT JOIN article_receipts n ON n.call_id=c.id WHERE c.id=?""",(call_id,)).fetchone()
@@ -220,9 +235,18 @@ class ArticleRuns:
             if event!='interrupted' and (row['outcome']!='active' or row['phone_ended_at'] or
                                           not current_task(db,row['queue_id'],row['article_basis'])):
                 return False
+            if event in ('played','interrupted'):
+                events = dict(db.execute('SELECT event,text FROM article_turns WHERE call_id=? AND turn_id=?',
+                                         (call_id,plan['turn_id'])))
+                if events.get('started') != plan['text'] or 'interrupted' in events or 'played' in events:
+                    return False
+            at = _now()
             db.execute("""INSERT OR IGNORE INTO article_turns(call_id,turn_id,event,at,text,question,quote,citations)
-                VALUES(?,?,?,?,?,?,?,?)""",(call_id,plan['turn_id'],event,_now(),plan['text'],plan.get('question',''),
+                VALUES(?,?,?,?,?,?,?,?)""",(call_id,plan['turn_id'],event,at,plan['text'],plan.get('question',''),
                     plan.get('quote',''),encode(plan.get('citations',[]))))
+            if event=='played' and plan.get('notice_delivery') and plan.get('kind')=='intro':
+                db.execute("""UPDATE article_receipts SET played_at=COALESCE(played_at,?)
+                              WHERE call_id=? AND delivery_mode='phone'""",(at,call_id))
             if event=='ack' and plan.get('quote'):
                 db.execute('UPDATE article_receipts SET suggested_quote=? WHERE call_id=?',(plan['quote'],call_id))
             return True

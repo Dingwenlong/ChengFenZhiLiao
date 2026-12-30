@@ -13,13 +13,13 @@ async function until(check,message){
 }
 
 let bundle;
-async function desk(t,route='contacts'){
+async function desk(t,route='contacts',permission='allowed'){
   bundle??=esbuild.build({stdin:{contents:"import './renderer/main.jsx'",resolveDir:__dirname},
     bundle:true,write:false,preserveSymlinks:true,loader:{'.css':'empty','.ico':'dataurl','.wgsl':'text'},
     banner:{js:'const fixtureImages=()=>({});'},define:{'process.env.NODE_ENV':'"production"','import.meta.glob':'fixtureImages'}});
   const {window}=new JSDOM('<div id="root"></div>',{url:'https://desk.invalid/#/'+route,runScripts:'outside-only'});
   t.after(()=>window.close());
-  const customer={id:9,name:'虚构客户',phone:'13800000009',permission:'allowed',evidence:'模拟门店预约'};
+  const customer={id:9,name:'虚构客户',phone:'13800000009',permission,evidence:'模拟门店预约'};
   const blocked={id:10,name:'已停联客户',phone:'13800000010',permission:'blocked',evidence:'停止联系'};
   const call={...customer,id:83,contact_id:9,article_id:2,article_title:'门店预约',purpose:'product',
     outcome:'connected',started_at:'2026-04-02T10:14',dialed_at:'2026-04-02T10:14',connected_at:'2026-04-02T10:15',
@@ -38,6 +38,7 @@ async function desk(t,route='contacts'){
     if(op==='crm_profiles')return [profile,{contact_id:10,tags:[],intent:'unknown'}];
     if(op==='crm_context')return {...profile,contact:customer,sources:[source],call:args.call_id?source:null};
     if(op==='crm_save_profile'){Object.assign(profile,args);return true;}
+    if(op==='grant_contacts')return 1;
     if(op==='permission'){customer.permission=args.permission;return true;}
     if(op==='crm_create'){rows.push({...customer,...args,id:31,status:'open'});return {id:31};}
     if(op==='crm_close'){Object.assign(rows[0],args);return true;}
@@ -141,4 +142,20 @@ test('跟进页过滤已停联客户，取消待办和产品复盘分别提交',
   await click('确认未成交','form.dialog');
   await until(()=>query('.crm-list .empty'),'复盘结果未刷新');
   assert.deepEqual(ops.find(([op])=>op==='crm_review_product')[1],{call_id:83,reviewed:true});
+});
+
+test('批量核实仅包含本页待确认客户，要求明确范围并保留依据',async t=>{
+  const {ops,query,click,edit}=await desk(t,'contacts','pending');
+  await click('核实本页许可 · 1');
+  await until(()=>query('form.dialog select'),'未显示用途');
+  assert.equal(query('form.dialog select').value,'');
+  edit('form.dialog select','notice');
+  edit('form.dialog textarea','本机演练授权记录');
+  query('form.dialog input[type=checkbox]').click();
+  await click('确认登记','form.dialog');
+  await until(()=>ops.some(([op])=>op==='grant_contacts'),'未提交核对');
+  assert.deepEqual(ops.find(([op])=>op==='grant_contacts')[1],{
+    contact_ids:[9],scope:'notice',evidence:'本机演练授权记录',verified:true
+  });
+  assert.ok(!ops.some(([op])=>op==='unattended_start'||op==='task_start'));
 });

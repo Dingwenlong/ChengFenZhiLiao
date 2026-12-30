@@ -221,9 +221,13 @@ test('Gemini mode explains live audio processing, leaves trials local and gates 
   await until(()=>query('.article-start'),'product batch check failed');
   assert.match(query('.article-start').textContent,/Google Gemini 4 Live.*原始来话音频/);
   assert.doesNotMatch(query('.article-start').textContent,/火山方舟/);
+  assert.equal(btn('开始拨打').disabled,true);
+  query('.article-start input[type=checkbox][required]').click();
   await click('开始拨打');
+  assert.equal(start,undefined);
+  await click('确认开始实拨');
   await until(()=>btn('补充 Gemini 语音授权'),'missing supplementary consent');
-  assert.equal(start.notice_scope_checked,false);
+  assert.equal(start.notice_scope_checked,true);
   assert.ok(btn('开始文章对话').disabled);
   await click('补充 Gemini 语音授权');
   await until(()=>query('form.dialog'),'missing consent dialog');
@@ -313,6 +317,8 @@ test('article handbook opens and the checked batch starts with its reviewed cons
   assert.equal(btn('开始拨打').disabled,true);
   query('.article-start input[type=checkbox][required]').click();
   await click('开始拨打');
+  assert.equal(calls.some(c=>c.op==='unattended_start'),false);
+  await click('确认开始实拨');
   await until(()=>!query('dialog'),'checked batch did not start');
   assert.deepEqual(JSON.parse(JSON.stringify(calls.find(c=>c.op==='unattended_start').args)),
     {article_token:'checked-article',caller_name:'预约中心',notice_scope_checked:true,record_calls:false,consent_note:''});

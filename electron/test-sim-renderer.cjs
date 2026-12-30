@@ -239,6 +239,26 @@ test('persistent handoff belongs to its call and disappears when a new call beco
   assert.ok(query('section.sim-call'),'the workbench must remain usable');
 });
 
+test('a pending handoff is visible across routes and confirms the exact call',async t=>{
+  const {desk,emit,query}=await workbench(t);
+  desk.snapshot={...desk.snapshot,active:{id:7,phone_state:'active',handoff_remaining:20}};
+  let accepted;
+  desk.request=async(op,args)=>{
+    if(op==='snapshot')return desk.snapshot;
+    if(op==='handoff'){
+      accepted=args.call_id;
+      desk.snapshot={...desk.snapshot,active:{...desk.snapshot.active,handoff_remaining:0}};
+      return true;
+    }
+    throw Error('Unexpected request '+op);
+  };
+  emit({event:'phone_state'});
+  await until(()=>query('.handoff .accept-line'),'countdown did not appear');
+  assert.match(query('.handoff').textContent,/秒/);
+  query('.accept-line').click();
+  await until(()=>accepted===7&&!query('.accept-line'),'takeover was not acknowledged');
+});
+
 test('a child render failure leaves an actionable workbench error page',async t=>{
   const {desk,emit,query,window}=await workbench(t);
   // React reports this intentionally injected rendering exception to the renderer console.

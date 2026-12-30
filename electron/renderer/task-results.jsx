@@ -3,7 +3,7 @@ import {FileText,MessageSquarePlus,Users} from 'lucide-react';
 import {Btn,Empty,SearchBox,mask,outcome} from './shared';
 import {matchesCustomer,Pager,models,purposes,timingLabel} from './task-editor';
 
-const statuses={pending:'未拨',active:'通话中',done:'已处理',blocked:'已排除'};
+const statuses={pending:'未拨',active:'通话中',unresolved:'拨号待核实',done:'已处理',blocked:'已排除'};
 const receipts={confirmed:'已确认收悉',follow_up:'需跟进',suggested:'待核实收悉'};
 
 export function retryable(row) {
@@ -33,6 +33,7 @@ export function TaskResults({task,openCall,openFollowup}) {
   const page=Math.min(number,Math.max(1,Math.ceil(rows.length/size)));
   const stats=[['总人数',task.total],['未拨',task.pending],['通话中',task.active],['已处理',task.done],
     ['已排除',task.blocked],['已接通',task.connected],task.purpose==='notice'?['已收悉',task.confirmed]:['已成交',task.converted]];
+  if(task.unresolved)stats.push(['拨号待核实',task.unresolved]);
   return <div className="task-results">
     <dl className="task-stats" aria-label="执行统计">
       {stats.map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value??0}</dd></div>)}

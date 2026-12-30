@@ -189,7 +189,7 @@ class ArticleDialogueTests(unittest.TestCase):
 
     def test_explicit_price_tier_preserved_for_nonmembers_and_synonym_boundaries(self):
         for original, promotion, standard in [('原价','促销价','常规价'), ('划线价','限时价','日常价')]:
-            d = ArticleDialogue(article(f'{original}299元；{promotion}159元；{standard}199元；会员价129元。'), {})
+            d = ArticleDialogue(article(f'{original}299元；{promotion}159元；{standard}199元；会员价129元。\n活动价有效至2099年1月1日。'), {})
             for question, price in [('我不是会员，活动价多少钱？','159'), ('没有会员，优惠价多少钱？','159'),
                                     ('无会员多少钱？','199'), (original+'呢','299'), (standard+'呢','199')]:
                 with self.subTest(question=question, promotion=promotion):

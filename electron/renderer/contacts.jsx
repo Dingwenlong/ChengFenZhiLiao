@@ -3,6 +3,11 @@ import {CalendarDays, CalendarPlus, ChevronDown, ChevronLeft, ChevronRight, File
 import {Badge, Btn, Empty, Field, localTime, mask, permissions, readError, request, states} from './shared';
 import './contacts.css';
 
+const scopes={product:'产品推荐',notice:'客户通知',both:'产品推荐和客户通知'};
+const scopeField={key:'scope',label:'许可用途',type:'select',required:true,
+  options:[['','请选择已核实的用途'],...Object.entries(scopes)]};
+const evidenceField={key:'evidence',label:'许可依据',type:'area',required:true,note:'注明客户同意的时间、渠道与授权记录编号。'};
+const verifyField={key:'verified',type:'checkbox',label:'我已逐一核实客户同意所选用途',required:true};
 export const emptyContactSearch = {keyword:'', day:'', status:'', permission:'', intent:''};
 const intents = {unknown:'未评估', low:'低意向', medium:'中意向', high:'高意向', customer:'已购客户'};
 const pageSize = 25;
@@ -77,12 +82,11 @@ function ContactDetails({row, s, dialog, showHistory, openFollowup}) {
     title:'核对联系许可',hint:'按实际授权登记。改为待确认会移除未拨排期并取消未结跟进。',
     fields:[
       {key:'permission',type:'select',label:'许可状态',initial:row.permission,options:[['allowed','已获许可'],['pending','待确认']]},
-      {key:'evidence',label:'许可依据',type:'area',required:true,note:'记录客户同意的时间、渠道与联系范围。',when:v=>v.permission==='allowed'},
-      {key:'verified',type:'checkbox',label:'我已核实客户同意本次联系范围',required:true,when:v=>v.permission==='allowed'},
+      ...[scopeField,evidenceField,verifyField].map(field=>({...field,when:v=>v.permission==='allowed'})),
     ],
     submit:v=>{
       if(v.permission==='allowed'&&(!v.verified||!v.evidence.trim()))throw Error('请核实并填写许可依据。');
-      return request('permission',{contact_id:row.id,permission:v.permission,evidence:v.permission==='allowed'?v.evidence.trim():'待人工确认'});
+      return request('permission',{contact_id:row.id,permission:v.permission,scope:v.scope||'',evidence:v.permission==='allowed'?v.evidence.trim():'待人工确认'});
     },
   });
   const block = () => dialog({
@@ -100,10 +104,10 @@ function ContactDetails({row, s, dialog, showHistory, openFollowup}) {
           <p className="preserve">{profile.note||'暂无客户备注'}</p>
         </div>
         <div><h3>联系许可</h3>
-          <p>{row.permission==='allowed'&&row.evidence==='导入默认许可'?'导入时默认允许':permissions[row.permission]}　·　{localTime(profile.contact.permission_updated_at)}</p>
+          <p>{scopes[row.contact_scope]||permissions[row.permission]}　·　{localTime(profile.contact.permission_updated_at)}</p>
           <p className="preserve">{row.evidence||'尚未登记依据'}</p>
           {profile.history.length>0&&<details><summary>最近许可变更</summary>
-            {profile.history.map((h,i)=><p key={i}>{localTime(h.changed_at)} · {permissions[h.permission]}　{h.evidence}</p>)}
+            {profile.history.map((h,i)=><p key={i}>{localTime(h.changed_at)} · {scopes[h.contact_scope]||permissions[h.permission]}　{h.evidence}</p>)}
           </details>}
         </div>
       </div>}
@@ -172,6 +176,13 @@ export default function Contacts({s, dialog, importContacts, saveContactTemplate
     setExpanded(null); setPage(1);
     if (scrollBox.current) scrollBox.current.scrollTop = 0;
   };
+  const pending=visible.filter(row=>row.permission==='pending');
+  const verifyPage=()=>dialog({
+    title:'核实本页 '+pending.length+' 位客户的联系许可',
+    hint:'仅适用于同一份授权依据。请核对以下客户。'+pending.map(r=>(r.name||'未署名')+' · '+r.phone.slice(-4)).join('、'),
+    fields:[scopeField,evidenceField,verifyField],confirm:'确认登记',
+    submit:v=>request('grant_contacts',{contact_ids:pending.map(r=>r.id),scope:v.scope,evidence:v.evidence.trim(),verified:v.verified}),
+  });
   const changePage = n => {
     setPage(n); setExpanded(null);
     if (scrollBox.current) scrollBox.current.scrollTop = 0;
@@ -182,6 +193,7 @@ export default function Contacts({s, dialog, importContacts, saveContactTemplate
       <div className="contact-list-tools">
         <span role="status">{ready && !result.error ? '共 ' + rows.length + ' 位客户' : ''}</span>
         <div>
+          {s.crm&&pending.length>0&&<Btn icon={ShieldCheck} onClick={verifyPage}>核实本页许可 · {pending.length}</Btn>}
           <Btn icon={FileDown} onClick={saveContactTemplate}>导入模板</Btn>
           <Btn icon={UserRoundPlus} onClick={importContacts}>导入客户</Btn>
         </div>
@@ -193,7 +205,7 @@ export default function Contacts({s, dialog, importContacts, saveContactTemplate
             const rowKey = s.crm||!row.queue_id ? 'c'+row.id : 'q'+row.queue_id;
             const open = expanded === rowKey;
             const current = s.active?.contact_id === row.id && s.active.queue_id === row.queue_id;
-            const callable = row.scheduled_day === s.date && row.queue_status === 'queued' && row.permission === 'allowed';
+            const callable = row.scheduled_day === s.date && row.queue_status === 'queued' && row.permission === 'allowed' && ['both',row.purpose].includes(row.contact_scope);
             return (
               <Fragment key={rowKey}>
                 <tr className={open ? 'contact-row expanded' : 'contact-row'}>

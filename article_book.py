@@ -118,6 +118,23 @@ def _check_price_table(rows, report):
                 prices[key] = (value, at)
 
 
+FAQ_MARKER = '【问答】'
+
+
+def notice_boundary(body):
+    """Keep line numbers intact while separating the optional reference section."""
+    lines = body.splitlines()
+    markers = [i for i,line in enumerate(lines) if line.strip() == FAQ_MARKER]
+    if body.count(FAQ_MARKER) != len(markers) or len(markers)>1:
+        raise ValueError('请将【问答】单独写在一行，全文最多使用一次。')
+    if markers:
+        i = markers[0]
+        if not any(line.strip() for line in lines[:i]) or not any(line.strip() for line in lines[i+1:]):
+            raise ValueError('【问答】前须填写必播内容，后面须填写问答资料。')
+        return i+1
+    return len(lines)+1
+
+
 def inspect_article(body, purpose):
     body = _text(body, '正文', MAX_BODY)
     if purpose not in _PURPOSES:
@@ -130,6 +147,11 @@ def inspect_article(body, purpose):
     if not body:
         report(0, '未填写正文。', '上传文件或粘贴本次通话的原文。')
         return issues
+    if purpose == 'notice':
+        try:
+            notice_boundary(body)
+        except ValueError as exc:
+            report(0, str(exc), '没有问答资料时，请删除分隔行。')
     original_lines = body.split('\n')
     lines = [unicodedata.normalize('NFKC', line) for line in original_lines]
     facts = {}
@@ -437,6 +459,8 @@ class ArticleBook:
         title, body, source = _text(title,'标题',200), _text(body,'正文',MAX_BODY), _text(source,'来源',300)
         if not title or not body or purpose not in _PURPOSES:
             raise ValueError('请填写文章标题、正文并选择用途。')
+        if purpose == 'notice':
+            notice_boundary(body)
         source = source or '粘贴正文'
         fields = json.dumps(article_fields(body),ensure_ascii=False)
         now = _now()

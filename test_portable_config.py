@@ -89,6 +89,25 @@ class PortableSettingsTests(unittest.TestCase):
                 file.write_bytes(raw)
                 with self.assertRaises(ValueError):pc.load(file)
 
+    def test_legacy_keys_are_protected_on_save_and_foreign_user_keeps_public_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file=Path(directory)/pc.FILENAME
+            original={'caller_name':'本地测试','ark_key':'fixture-only'}
+            file.write_text(json.dumps(original),encoding='utf8')
+            warnings=[]
+            self.assertEqual(pc.load(file,warnings=warnings),original)
+            self.assertTrue(warnings)
+            pc.save(file,original)
+            self.assertNotIn('fixture-only',file.read_text(encoding='utf8'))
+            self.assertEqual(pc.load(file),original)
+            protected=file.read_bytes()
+            with patch('credential_store._dpapi',side_effect=OSError):
+                warnings=[]
+                self.assertEqual(pc.load(file,warnings=warnings),{'caller_name':'本地测试'})
+                self.assertTrue(warnings)
+                with self.assertRaises(ValueError):pc.save(file,original)
+                self.assertEqual(file.read_bytes(),protected)
+
     def test_device_binding_survives_reordering_and_refuses_ambiguous_names(self):
         saved = pc.device_name(2,[{'id':2,'name':'Virtual Mic · Windows WASAPI'}])
         changed = [{'id':2,'name':'Other Input · Windows WASAPI'},{'id':12,'name':saved}]

@@ -10,12 +10,12 @@ const { allowMicrophone, isEntry, recordingFile, stopEngine } = require('./desk-
 const applicationTitle = '成分知了';
 const articleOperations = ['article_get','article_publish','article_disable','article_try','article_candidates','article_check','article_suggest','article_demo_start','article_demo_next'];
 const workOperations = new Set([
-  'task_get','task_save','task_check','task_preview','task_start','task_demo_start','task_pause','task_cancel',
+  'task_get','task_save','task_check','task_preview','task_start','task_demo_start','task_pause','task_cancel','resolve_dispatch',
   'assistant_save','assistant_preview','crm_profiles','crm_save_profile','crm_context',
   'crm_followups','crm_create','crm_close','crm_reviews','crm_review_product',
 ]);
 const entry = path.join(__dirname, 'ui-dist', 'index.html');
-const exposed = new Set(['select_voice','voice_sample','confirm_sale','review_notice','snapshot','activity','search_contacts','permission','hangup_call','unattended_start','unattended_stop','mark_dialed','mark_connected','consent','revoke','record_start','record_stop','bot_start','bot_stop','article_demo_turn','handoff','finish','call_detail','delete_media','devices','settings','process','sim_incoming','sim_answer','sim_utter','sim_utter_audio','sim_playback','sim_hangup','sim_state','sim_reset']);
+const exposed = new Set(['select_voice','voice_sample','confirm_sale','review_notice','snapshot','activity','search_contacts','permission','grant_contacts','hangup_call','unattended_start','unattended_stop','mark_dialed','mark_connected','consent','revoke','record_start','record_stop','bot_start','bot_stop','article_demo_turn','handoff','finish','call_detail','delete_media','devices','settings','process','sim_incoming','sim_answer','sim_utter','sim_utter_audio','sim_playback','sim_hangup','sim_state','sim_reset']);
 // A captured utterance is base64 PCM, so the simulated call carries a larger payload than ordinary requests.
 const AUDIO_OPS = new Set(['sim_utter_audio']);
 const MAX_PAYLOAD = 256 * 1024;

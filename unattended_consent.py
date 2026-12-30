@@ -84,13 +84,85 @@ def _play(sd, device, rate, pcm, is_current):
             if out.write(pcm[start:start+frame_bytes]):
                 raise RuntimeError('授权提示音输出丢帧，请由坐席核实。')
         _check(is_current)
-        out.stop()  # Drain B before opening A, so the disclosure cannot be its own reply.
+        out.stop()  # A positive reply is only eligible after the output has drained.
     finally:
         try:
             if out.active:
                 out.abort()
         finally:
             out.close()
+
+
+def _disclose(sd, source, sink, in_rate, out_rate, pcm, is_current, recognize):
+    """An independent local, RAM-only channel for refusals, never for opt-in."""
+    detector = TurnDetector()
+    turns = queue.Queue(maxsize=8)
+    done = threading.Event()
+    failed = threading.Event()
+    refused = threading.Event()
+    answers = []
+
+    def capture(data, frames, timing, status):
+        try:
+            if status:
+                failed.set()
+                return
+            turn = detector.feed(_asr_frame(data, in_rate))
+            if turn:
+                turns.put_nowait(turn[1])
+        except Exception:
+            failed.set()
+
+    def monitor():
+        while not done.is_set() or not turns.empty():
+            try:
+                audio = turns.get(timeout=.04)
+            except queue.Empty:
+                continue
+            try:
+                quote = recognize(audio)
+                decision = _decision(quote)
+                if decision in ('opt_out', 'review', 'no'):
+                    answers.append((decision, quote))
+                    refused.set()
+            except Exception:
+                failed.set()
+            finally:
+                del audio
+
+    def playing():
+        return not (refused.is_set() or failed.is_set()) and is_current()
+
+    _check(is_current)
+    worker = threading.Thread(target=monitor, daemon=True)
+    worker.start()
+    error = None
+    try:
+        with sd.RawInputStream(device=source,samplerate=in_rate,channels=1,dtype='int16',
+                               blocksize=in_rate*FRAME_MS//1000,callback=capture):
+            _play(sd,sink,out_rate,pcm,playing)
+            # Keep the full negative request if it started over the last word.
+            deadline = time.monotonic() + _RESPONSE_SECONDS
+            while detector.speech is not None and playing() and time.monotonic() < deadline:
+                refused.wait(.04)
+    except Exception as exc:
+        error = exc
+    finally:
+        tail = detector.finish()
+        if tail:
+            try:turns.put_nowait(tail)
+            except queue.Full:failed.set()
+        done.set()
+        worker.join(timeout=5)
+    for priority in ('opt_out', 'review', 'no'):
+        for answer in answers:
+            if answer[0] == priority:
+                return answer
+    if worker.is_alive() or failed.is_set() or tail:
+        return 'review',''
+    if error:
+        raise error
+    return None
 
 
 def _listen(sd, device, rate, is_current):
@@ -107,20 +179,19 @@ def _listen(sd, device, rate, is_current):
             if status:
                 raise RuntimeError('客户来话丢帧，无法核实本次授权。')
             pcm = _asr_frame(data,rate)
-            if not armed:
-                # If speech is already in progress, never accept its clipped tail as consent.
+            if not armed and detector.speech is None:
+                # A clipped start is useful for detecting refusals only. Freeze
+                # eligibility once speech starts, including during trailing silence.
                 samples = array('h',pcm)
                 if sum(abs(x) for x in samples) >= 120 * len(samples):
                     silence,required = 0,15
-                    return
-                silence += 1
-                armed = silence >= required
-                if not armed:
-                    return
+                else:
+                    silence += 1
+                    armed = silence >= required
             item = detector.feed(pcm)
             if item is None:
                 return
-            result = item[1]
+            result = item[1],armed
         except Exception as exc:
             result = exc
         complete.set()
@@ -133,15 +204,22 @@ def _listen(sd, device, rate, is_current):
         while True:
             remaining = end - time.monotonic()
             if remaining <= 0:
-                return None
+                break
             try:
                 value = response.get(timeout=min(.08,remaining))
             except queue.Empty:
-                _check(is_current)
+                if not is_current():break
                 continue
             if isinstance(value,Exception):
                 raise value
             return value
+    if not response.empty():
+        value=response.get_nowait()
+        if isinstance(value,Exception):raise value
+        return value
+    tail=detector.finish()
+    if not tail:_check(is_current)
+    return tail,False
 
 
 def prepare(voice_id):
@@ -171,18 +249,20 @@ def ask_consent(config, voice_id, text, is_current, recognize=None):
             recognize = _local_result(load_recognizer,is_current)
         for prompt in (text,_REPEAT):
             prompt_pcm = _local_result(voices.synthesize,is_current,prompt,out_rate,voice_id,'local')
-            _play(sd,sink,out_rate,prompt_pcm,is_current)
-            pcm = _listen(sd,source,in_rate,is_current)
+            refusal = _disclose(sd,source,sink,in_rate,out_rate,prompt_pcm,is_current,recognize)
+            if refusal:
+                return refusal
+            pcm,eligible = _listen(sd,source,in_rate,is_current)
             if pcm is None:
                 return 'timeout',''
-            # A complete response was captured on this line. Finish its local ASR
-            # even if the handset disconnects, but never act on a late opt-in.
+            # Review even a cut-off refusal locally, never accept its clipped tail.
             quote = recognize(pcm)
             del pcm
             decision = _decision(quote)
-            if decision in ('opt_out','no'):
+            if decision in ('opt_out','no','review'):
                 return decision,quote
             _check(is_current)
+            if not eligible:return 'timeout',''
             if decision!='unclear':
                 return decision,quote
         return 'unclear',quote

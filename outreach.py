@@ -2,13 +2,16 @@
 import json
 from datetime import date, datetime, time
 from pathlib import Path
+import dispatch_review
 
 from article_dialogue import ArticleDialogue
+from contact_permissions import import_contact, require_scope
 from article_runs import ArticleRuns, digest, encode
 from store import normalize_phone, _now
 
 
 _SCHEMA = """
+BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS outreach_tasks(
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
     state TEXT NOT NULL CHECK(state IN ('draft','running','paused','completed','cancelled')),
@@ -31,6 +34,7 @@ CREATE TABLE IF NOT EXISTS task_members(
 );
 CREATE INDEX IF NOT EXISTS task_member_order ON task_members(task_id, position);
 CREATE INDEX IF NOT EXISTS task_member_contact ON task_members(contact_id);
+CREATE INDEX IF NOT EXISTS pending_dispatch ON calls(id) WHERE outcome='dispatch_pending';
 CREATE TRIGGER IF NOT EXISTS hold_pending_fields BEFORE DELETE ON daily_queue
 WHEN OLD.status='queued'
     AND EXISTS(SELECT 1 FROM contacts WHERE id=OLD.contact_id AND permission='pending')
@@ -43,11 +47,13 @@ WHEN NEW.permission='blocked'
 BEGIN
     UPDATE task_members SET params_json='{}' WHERE contact_id=NEW.id;
 END;
-CREATE VIEW IF NOT EXISTS task_progress AS
+DROP VIEW IF EXISTS task_progress;
+CREATE VIEW task_progress AS
     SELECT m.task_id,m.contact_id,m.position,m.queue_id,p.name,p.phone,p.permission,
         COALESCE(q.params_json,m.params_json) AS params_json,c.id AS call_id,c.outcome,
         COALESCE(c.converted,0) AS converted,(c.connected_at IS NOT NULL) AS connected,
-        CASE WHEN c.outcome='active' THEN 'active' WHEN c.id IS NOT NULL THEN 'done'
+        CASE WHEN c.outcome='dispatch_pending' THEN 'unresolved'
+             WHEN c.outcome='active' THEN 'active' WHEN c.id IS NOT NULL THEN 'done'
              WHEN p.permission<>'allowed' THEN 'blocked' ELSE 'pending' END AS status,
         CASE WHEN n.confirmed_at IS NOT NULL THEN 'confirmed' WHEN n.follow_up THEN 'follow_up'
              WHEN n.suggested_quote<>'' THEN 'suggested' ELSE '' END AS receipt,
@@ -58,11 +64,13 @@ CREATE VIEW IF NOT EXISTS task_progress AS
     LEFT JOIN calls c ON c.queue_id=q.id
     LEFT JOIN article_receipts n ON n.call_id=c.id
     LEFT JOIN crm_call_reviews r ON r.call_id=c.id;
+COMMIT;
 """
 _SUMMARY = """
 SELECT t.*,v.title AS article_title,v.purpose,
     count(m.contact_id) AS total, count(CASE WHEN m.status='pending' THEN 1 END) AS pending,
     count(CASE WHEN m.status='active' THEN 1 END) AS active,
+    count(CASE WHEN m.status='unresolved' THEN 1 END) AS unresolved,
     count(CASE WHEN m.status='done' THEN 1 END) AS done,
     count(CASE WHEN m.status='blocked' THEN 1 END) AS blocked,
     count(CASE WHEN m.connected THEN 1 END) AS connected,
@@ -142,6 +150,8 @@ class TaskCenter:
         with store._db() as db:
             db.executescript(_SCHEMA)
             running = [r[0] for r in db.execute("""SELECT t.id FROM outreach_tasks t WHERE t.state='running'
+                       OR (t.state='paused' AND EXISTS (
+                           SELECT 1 FROM task_progress p WHERE p.task_id=t.id AND p.status='unresolved'))
                        OR (t.state='paused' AND NOT EXISTS (
                            SELECT 1 FROM task_progress p WHERE p.task_id=t.id
                            AND p.status IN ('pending','active')))""")]
@@ -223,7 +233,7 @@ class TaskCenter:
             if len(phones)!=1 or len(names)>1 or any(labels.count(k)>1 for k in article['fields']):
                 raise ValueError('首行需包含唯一的手机号列，姓名和每个文章字段最多出现一次。')
             fields = {k:labels.index(k) for k in article['fields'] if k!='姓名' and k in labels}
-            result = dict(added=0,duplicate=0,blocked=0,invalid=0,recipients=[],
+            result = dict(added=0,duplicate=0,pending=0,blocked=0,invalid=0,recipients=[],
                           missing=[k for k in article['fields'] if k!='姓名' and k not in fields])
             seen = {}
             with self.store._db(write=True) as db:
@@ -245,17 +255,16 @@ class TaskCenter:
                     if len(seen)>300:
                         raise ValueError('单次导入最多 300 个不同号码，请分批导入。本次未写入。')
                     at = _now()
-                    result['added']+=db.execute("""INSERT INTO contacts
-                        (name,phone,permission,evidence,source,created_at,permission_updated_at)
-                        VALUES(?,?,'allowed','导入默认许可',?,?,?) ON CONFLICT(phone) DO NOTHING""",
-                        (name,number,path.name,at,at)).rowcount
-                    person = db.execute('SELECT id,name,permission FROM contacts WHERE phone=?',(number,)).fetchone()
-                    if person['permission']!='allowed':
+                    result['added']+=import_contact(db,name,number,path.name,at)
+                    person = db.execute('SELECT id,name,permission,contact_scope FROM contacts WHERE phone=?',(number,)).fetchone()
+                    if person['permission']=='blocked':
                         result['blocked']+=1
                         continue
+                    if person['permission']=='pending':
+                        result['pending']+=1
                     if '姓名' in article['fields']:
                         params['姓名']=person['name'] or name
-                    result['recipients'].append(dict(contact_id=person['id'],name=person['name'],phone=number,params=params))
+                    result['recipients'].append(dict(contact_id=person['id'],name=person['name'],phone=number,permission=person['permission'],contact_scope=person['contact_scope'],params=params))
         return result
 
     def profile(self, task):
@@ -303,6 +312,7 @@ class TaskCenter:
 
     def check(self,task_id,revision,provider,settings_stamp):
         self.checked = None
+        self.store.ensure_dispatch_clear()
         task = self.get(task_id,ident(revision))
         if task['state'] not in ('draft','paused') or task['active']:
             raise ValueError('请先核实并结束当前通话，选择草稿或已暂停的任务。')
@@ -333,8 +343,7 @@ class TaskCenter:
         return result
 
     def checked_task(self,task_id,revision,token,scope_checked,settings_stamp):
-        if scope_checked is not True:
-            raise ValueError('请逐一确认本次联系许可覆盖任务用途。')
+        require_scope(scope_checked)
         task = self.get(task_id,ident(revision))
         expected = (task_id,revision,token,settings_stamp,digest(self._pending(task)))
         if self.checked!=expected or task['state'] not in ('draft','paused') or task['active']:
@@ -345,7 +354,10 @@ class TaskCenter:
 
     def schedule(self,runs,token,provider,caller,record,note,scope,task=None):
         """Publish the day queue, batch ownership and task state in one transaction."""
+        require_scope(scope)
         def bind(db,batch,article,rows):
+            if self.store.dispatch_review(db):
+                raise ValueError('上次拨号待核实，请先核对手机记录。')
             now = _now()
             if task is None:
                 tid = _insert(db,dict(name=article['title'][:80],article_id=article['id'],
@@ -392,40 +404,50 @@ class TaskCenter:
     def abort_before_dispatch(self,call_id):
         """Keep the audit record, but release the original slot only before the ADB send."""
         with self.store._db(write=True) as db:
-            row=db.execute("""SELECT q.id,q.contact_id,q.day,q.purpose FROM daily_queue q
+            row=db.execute("""SELECT c.id,q.id AS queue_id,q.contact_id,q.day,q.purpose FROM daily_queue q
                 JOIN calls c ON c.queue_id=q.id JOIN task_members m ON m.queue_id=q.id
                 WHERE c.id=? AND c.outcome='active' AND q.status='active'
                   AND c.dialed_at IS NULL AND c.connected_at IS NULL""",(call_id,)).fetchone()
             if not row:
                 raise ValueError('请核实当前呼叫，未释放本通排期。')
-            audit=db.execute("""INSERT INTO daily_queue(day,contact_id,status,purpose)
-                VALUES(?,?,'done',?)""",(row['day'],row['contact_id'],row['purpose'])).lastrowid
-            db.execute("""UPDATE calls SET queue_id=?,outcome='interrupted',ended_at=?,
-                phone_disconnect_cause='not_dispatched' WHERE id=?""",(audit,_now(),call_id))
-            db.execute("UPDATE daily_queue SET status='queued' WHERE id=?",(row['id'],))
+            dispatch_review.release_slot(db,row,'interrupted')
             self.store._log(db,'call','在提交拨号前暂停，客户仍在待拨名单中。',call_id,row['contact_id'])
+
+    def resolve_dispatch(self,call_id,outcome,phone_checked=False,correct_end=False):
+        with self.store._db(write=True) as db:
+            tid=dispatch_review.resolve(self.store,db,ident(call_id),outcome,phone_checked,correct_end)
+            if tid:
+                self._settle(db,tid,'已核实上次拨号，请重新检查剩余客户。')
+        self.checked=None
+        return True
 
     def settle(self,task_id,message):
         with self.store._db(write=True) as db:
-            row = _fetch(db,task_id)
-            if row['state'] not in ('running','paused'):
-                return
-            complete = not (row['pending'] or row['active'])
-            if complete and row['blocked'] and db.execute("""SELECT 1 FROM task_progress
-                    WHERE task_id=? AND status='blocked' AND permission='pending'""",(task_id,)).fetchone():
-                complete=False
-                message='剩余客户许可待核实，已暂停任务。'
-            state = 'completed' if complete else 'paused'
-            if complete:
-                message='所有名单已处理。' if not row['blocked'] else '任务结束，已排除无有效许可的客户。'
-            if row['state']!=state or row['message']!=message:
-                db.execute('UPDATE outreach_tasks SET state=?,message=?,updated_at=?,revision=revision+1 WHERE id=?',
-                           (state,message[:350],_now(),task_id))
+            self._settle(db,task_id,message)
+
+    @staticmethod
+    def _settle(db,task_id,message):
+        row = _fetch(db,task_id)
+        if row['state'] not in ('running','paused'):
+            return
+        complete = not (row['pending'] or row['active'] or row['unresolved'])
+        if row['unresolved']:
+            message='上次拨号待核实。请核对手机通话记录后再继续。'
+        if complete and row['blocked'] and db.execute("""SELECT 1 FROM task_progress
+                WHERE task_id=? AND status='blocked' AND permission='pending'""",(task_id,)).fetchone():
+            complete=False
+            message='剩余客户许可待核实，已暂停任务。'
+        state = 'completed' if complete else 'paused'
+        if complete:
+            message='所有名单已处理。' if not row['blocked'] else '任务结束，已排除无有效许可的客户。'
+        if row['state']!=state or row['message']!=message:
+            db.execute('UPDATE outreach_tasks SET state=?,message=?,updated_at=?,revision=revision+1 WHERE id=?',
+                       (state,message[:350],_now(),task_id))
 
     def cancel(self,task_id,revision):
         with self.store._db(write=True) as db:
             row=_fetch(db,task_id,ident(revision))
-            if row['state'] not in ('draft','paused') or row['active']:
+            if row['state'] not in ('draft','paused') or row['active'] or row['unresolved']:
                 raise ValueError('请先暂停任务并核实当前通话的结果。')
             db.execute("""DELETE FROM daily_queue WHERE status='queued'
                           AND id IN (SELECT queue_id FROM task_members WHERE task_id=?)""",(task_id,))

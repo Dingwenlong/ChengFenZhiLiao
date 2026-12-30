@@ -237,13 +237,11 @@ class GeminiAgent(GuidedAgent, _LiveProtocol):
     """Reuse the device, interruption, authorization and playback audit gates."""
     def __init__(self, source, sink, on_status, *, api_key, paragraphs, on_review=None, **callbacks):
         super().__init__(source, sink, on_status, asr_provider='local',
-                         render_voice=self._render, **callbacks)
+                         render_voice=self._render, on_review=on_review, **callbacks)
         self.api_key = api_key
         self.paragraphs = paragraphs
         self.frames = queue.Queue(maxsize=160)
         self.input_finished = threading.Event()
-        self.review_failed = threading.Event()
-        self.on_review = on_review
         self.reply_audio = None
 
     def _customer_frame(self, pcm):
@@ -275,6 +273,8 @@ class GeminiAgent(GuidedAgent, _LiveProtocol):
                 continue
             try:
                 text = recognize(pcm)
+                if not text:
+                    self.review_failed.set()
                 if text and self.on_captured_request(text):
                     self.review_failed.set()
                     self.stop()
@@ -354,12 +354,18 @@ class GeminiAgent(GuidedAgent, _LiveProtocol):
             # Transport exception strings can contain the key or customer speech.
             failed = not self.ended.is_set()
         finally:
+            tail = self.vad.finish()
+            if tail:
+                # A truncated request is not a clean review. Still look for an
+                # explicit withdrawal locally, without reopening the socket.
+                self.review_failed.set()
+                try:self.turns.put_nowait((tail,threading.Event()))
+                except queue.Full:self.audio_error='末轮来话需人工核对。'
             self.input_finished.set()
             self.api_key = self.reply_audio = None
             self.stop()
             monitor.join(timeout=1)
             if self.on_review:
-                self.on_review(not (monitor.is_alive() or self.review_failed.is_set() or self.audio_error
-                                    or self.vad.speech is not None))
+                self.on_review(not (monitor.is_alive() or self.review_failed.is_set() or self.audio_error))
             if failed or self.audio_error or self.review_failed.is_set():
                 self.on_handoff('Gemini 实时语音已停止，请人工核对本通。')

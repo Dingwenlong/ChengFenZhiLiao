@@ -69,8 +69,8 @@ class UnattendedCalls(unittest.TestCase):
         self.stack.callback(self.shutdown)
         self.s.op_settings(audio_transport='local',input_id=11,output_id=12,key='test-only',ark_key='test-only')
         self.s.op_import_file('contacts',self.sheet('联系人',[['姓名','手机号'],['甲（模拟）','13800000001'],['乙（模拟）','13800000002']]))
-        self.s.op_permission(1,'allowed','合成测试许可')
-        self.s.op_permission(2,'allowed','合成测试预约许可')
+        self.s.op_permission(1,'allowed','合成测试许可', 'both')
+        self.s.op_permission(2,'allowed','合成测试预约许可', 'both')
 
     def sheet(self,name,rows):
         f=self.root/(name+'.csv')
@@ -117,7 +117,22 @@ class UnattendedCalls(unittest.TestCase):
         check = self.s.op_article_check(article['id'],recipients)
         self.assertTrue(check['token'],check['issues'])
         return self.s.call('unattended_start',dict(caller_name='测试门店',article_token=check['token'],
-                                                  notice_scope_checked=purpose=='notice'))
+                                                  notice_scope_checked=True))
+
+    def test_disconnect_without_cause_is_not_a_remote_hangup_or_timeout(self):
+        self.start()
+        for index in range(2):
+            self.wait(lambda:len(self.watches)>index and self.s.active and self.s._current()['dialed_at'])
+            handset=self.watches[index]
+            if index:
+                handset.report('active')
+                self.wait(lambda:self.s.voice_phase=='listening')
+            ident=self.s.active
+            handset.report('ended')
+            self.wait(lambda:self.s.db.get_call(ident)['ended_at'])
+            self.assertEqual(self.s.db.get_call(ident)['outcome'],'unknown_end')
+        stats=self.s.op_activity()['stats']
+        self.assertEqual((stats['total'],stats['connected'],stats['remote_hangup'],stats['no_answer']),(2,1,0,0))
 
     def test_local_consent_model_failure_prevents_first_dial(self):
         self.prepare.side_effect=ValueError('本地模型缺失')
@@ -168,9 +183,9 @@ class UnattendedCalls(unittest.TestCase):
         article=self.s.op_article_publish('新品','轻量随行杯采用不锈钢。','product')
         people=[dict(contact_id=1,params={})]
         def check():return self.s.op_article_check(article['id'],people)['token']
-        def start(token):self.s.call('unattended_start',dict(caller_name='测试',article_token=token))
+        def start(token):self.s.call('unattended_start',dict(caller_name='测试',article_token=token,notice_scope_checked=True))
         token=check()
-        self.s.op_permission(1,'allowed','新的模拟许可依据')
+        self.s.op_permission(1,'allowed','新的模拟许可依据', 'both')
         with self.assertRaisesRegex(ValueError,'变化'):start(token)
         token=check()
         self.s.op_article_publish('新品','随行杯有可拆卸杯盖。','product',article_id=article['id'],expected_version=1)
@@ -203,6 +218,7 @@ class UnattendedCalls(unittest.TestCase):
         old=self.s.op_call_detail(cid)['article']
         self.assertEqual(old['version'],1);self.assertIn('东区',old['body'])
         self.assertEqual([t['event'] for t in old['turns']],['started','interrupted'])
+        self.s.call('handoff',dict(call_id=cid))
         watch.report('ended');self.wait(lambda:self.s._current()['phone_ended_at'])
         self.s.call('finish',dict(outcome='connected',call_id=cid))
         self.s.call('delete_media',dict(call_id=cid))
@@ -216,7 +232,7 @@ class UnattendedCalls(unittest.TestCase):
         article=self.s.op_article_publish('随行杯','随行杯轻巧便携。\n标准价为 98 元。','product')
         check=self.s.op_article_check(article['id'],[dict(contact_id=1,params={})])
         with patch('article_dialogue._complete') as model:
-            self.s.call('unattended_start',dict(caller_name='模拟门店',article_token=check['token']))
+            self.s.call('unattended_start',dict(caller_name='模拟门店',article_token=check['token'],notice_scope_checked=True))
             self.wait(lambda:self.watches and self.watches[0].dispatched_once.is_set())
             watch=self.watches[0]
             watch.report('active')

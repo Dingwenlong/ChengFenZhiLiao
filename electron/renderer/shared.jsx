@@ -4,7 +4,8 @@ import {X,Check,Info,Search,ChevronRight,FileText,Layers3,Phone,Inbox,AlertCircl
 export const request=(op,args={})=>window.desk.request(op,args);
 export const mask=phone=>String(phone||'').replace(/^(\d{3})\d{4}(\d{4})$/,'$1 **** $2');
 export const localTime=s=>s?String(s).replace('T',' ').slice(0,16):'—';
-export const outcome={active:'进行中',connected:'接通并结束',remote_hangup:'接通后对方提前挂断',no_answer:'无人接听',busy:'忙线',declined:'拒绝后续营销',failed:'拨号失败',interrupted:'中途停止'};
+export const outcome={active:'进行中',connected:'接通并结束',remote_hangup:'接通后对方提前挂断',no_answer:'无人接听',busy:'忙线',declined:'拒绝后续营销',failed:'拨号失败',interrupted:'中途停止',
+  dispatch_pending:'拨号待核实',not_dispatched:'确认未拨出',unknown_end:'已断开，原因待核实'};
 export const permissions={pending:'待确认',allowed:'已获营销同意',blocked:'停止联系'};
 export const states={queued:'待拨打',active:'进行中',done:'已完成'};
 export const names={summary:'通话摘要',needs:'客户需求',next_action:'下一步',follow_up_time:'回访时间',customer_intent:'明确表达的意向'};

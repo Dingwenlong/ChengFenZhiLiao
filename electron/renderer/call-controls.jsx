@@ -16,10 +16,29 @@ export function phoneAttention(call) {
   return null;
 }
 
+export function TakeoverBanner({call,act}) {
+  const [remaining,setRemaining]=React.useState(call.handoff_remaining);
+  React.useEffect(()=>{
+    const until=performance.now()+call.handoff_remaining*1000;
+    const tick=()=>setRemaining(Math.max(0,Math.ceil((until-performance.now())/1000)));
+    tick();
+    const timer=setInterval(tick,250);
+    return ()=>clearInterval(timer);
+  },[call.id,call.handoff_remaining]);
+  return <div className="handoff" role="alert">
+    <Phone size={16}/>
+    <span>{remaining?'任务已暂停，'+remaining+' 秒内无人接管将结束本通。':'正在核对手机状态…'}</span>
+    <button className="back-to-call accept-line" disabled={!remaining}
+      onClick={()=>act(()=>request('handoff',{call_id:call.id}),'已接管，请使用当前通话音频设备。')}>确认接管</button>
+  </div>;
+}
+
 export default function CallControls({ s, act, dialog, showContact = false }) {
   const call = s.active;
   if (!call) return null;
   const notice=call.purpose==='notice';
+  const needsSupplement=notice&&!call.article?.played_at&&!call.article?.manual_delivery_at;
+  const demoNotice=call.article?.delivery_mode==='demo'||s.article_demo_enabled;
   const gemini=call.inference_provider==='gemini_live';
   const modelName=s.article_demo_enabled?'本地规则':'火山方舟 DeepSeek-V4.1-Flash';
   const rtc=!gemini&&call.audio_transport==='rtc';
@@ -82,14 +101,17 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
           options:s.disposition ? options.filter(([key]) => key === s.disposition) : [['','选择处理结果'], ...options] },
         { key:'connected', type:'checkbox', label:'本通实际已接通', when:canConfirm },
         ...(notice ? [
-          {key:'receipt',type:'select',label:'通知处理',initial:'keep',options:[['keep','保留播报状态'],['follow_up','仍需跟进'],['confirm','坐席确认客户已收悉']]},
-          {key:'quote',type:'area',label:'坐席核实的客户答复',initial:call.article?.suggested_quote||'',required:true,when:v=>v.receipt==='confirm'},
+          {key:'receipt',type:'select',label:'通知处理',initial:'keep',options:[['keep','保留播报状态'],['follow_up','仍需跟进'],['confirm','坐席确认客户已收悉']],when:answered},
+          {key:'manual_delivery',type:'checkbox',required:true,label:demoNotice?'已模拟人工补告全部必播内容':'坐席已向客户补告全部必播内容',
+            when:v=>answered(v)&&v.receipt==='confirm'&&needsSupplement},
+          {key:'quote',type:'area',label:'坐席核实的客户答复',initial:needsSupplement?'':call.article?.suggested_quote||'',required:true,when:v=>answered(v)&&v.receipt==='confirm'},
         ] : [{ key:'converted', type:'checkbox', label:'已成交（已核实本通成交）', when:answered }]),
         ...(!disconnected?[{ key:'ended', type:'checkbox', label:'已确认本次通话结束或未接通', required:true }]:[]),
       ],
       confirm:s.article_demo_enabled?'保存并结束':'保存结果',
       submit:value => currentCall('finish', { outcome:value.outcome, phone_end_checked:Boolean(value.ended), connected:answered(value), converted:Boolean(!notice && answered(value) && value.converted),
-        ...(notice?{notice_result:{action:value.receipt,quote:value.quote||''}}:{}) }),
+        ...(notice&&answered(value)?{notice_result:{action:value.receipt,quote:value.quote||'',
+          manual_delivery:value.receipt==='confirm'&&needsSupplement&&!!value.manual_delivery}}:{}) }),
     });
   }
 
@@ -104,11 +126,12 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
       <span>{s.article_demo_enabled?'文字对话':s.recording ? '正在录音' : '未录音'}</span><span>{s.single_auto?.active?'文章对话中':s.bot?'AI 对话中':'AI 已停止'}</span>
     </div>
     <div className="article-outcome"><b>{call.article_title} · v{call.article_version}</b>
+      {notice&&<p>{demoNotice?'文字预演 · 未向电话播报':call.article?.played_at?'必播内容已播完':'必播内容未播完'}</p>}
       {call.article?.suggested_quote&&<p>待坐席核对　“{call.article.suggested_quote}”</p>}</div>
     <div className="flow-actions">
       {live&&!batch&&manualCheck&&!call.dialed_at && <Btn icon={PhoneCall} onClick={() => markCall(false)}>确认已拨出</Btn>}
       {live&&!batch&&manualCheck&&!call.connected_at && <Btn icon={Phone} kind="primary" onClick={() => markCall(true)}>确认已接通</Btn>}
-      {live&&!batch&&(call.recording_consent ? <>
+      {live&&!batch&&!call.handoff_remaining&&(call.recording_consent ? <>
         {!s.article_demo_enabled&&<Btn icon={Mic} disabled={!s.recording && Boolean(call.recording)} onClick={() => act(() => currentCall(s.recording ? 'record_stop' : 'record_start'))}>{s.recording ? '停止录音' : '开始录音'}</Btn>}
         {s.single_auto?.active||s.bot?<Btn icon={Phone} kind="primary" onClick={()=>act(()=>currentCall('handoff'),'AI 已停止，请坐席在当前通话中接手。')}>人工接手</Btn>:<>
           <Btn icon={AudioLines} kind="primary" disabled={!call.connected_at||!call.article_authorized||!audioReady} onClick={()=>act(()=>currentCall('bot_start'))}>开始文章对话</Btn>
@@ -121,7 +144,7 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
       {live&&batch&&(s.single_auto?.active||s.bot)&&<Btn icon={Phone} kind="primary" onClick={()=>act(()=>currentCall('handoff'))}>人工接手</Btn>}
       {call.recording_consent&&<Btn kind="quiet" onClick={() => act(() => currentCall('revoke'), '已撤回本次同意并停止采集。')}>客户撤回同意</Btn>}
       {call.phone_monitored&&!disconnected&&<Btn icon={PhoneOff} disabled={!live||!call.phone_hangup_available} title={call.phone_hangup_available?'结束手机上已核实的这通电话':'手机通话身份待核实，可直接在手机上挂断'} onClick={()=>act(()=>currentCall('hangup_call'))}>{ending?'等待挂机确认':call.phone_needs_review?'请在手机上挂机':'挂断手机通话'}</Btn>}
-      {!batch&&<Btn onClick={finish}>登记通话结果</Btn>}
+      {!batch&&!call.handoff_remaining&&!ending&&<Btn onClick={finish}>登记通话结果</Btn>}
     </div>
   </section>;
 }

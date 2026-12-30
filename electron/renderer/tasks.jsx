@@ -88,10 +88,10 @@ export default function Tasks({s,go,notify,refresh,initialId,openFollowup,openCa
   const demo=s.article_demo_enabled===true;
   const article=task&&selectedArticle(task,s.articles||[]);
   const matchesModel=task?.dialogue_provider===(s.settings.dialogue_provider||'ark');
-  const idle=!s.active&&!s.unattended?.enabled&&!s.unattended?.task_id&&(!s.sim||s.sim.state==='ended');
+  const idle=!s.active&&!s.dispatch_review&&!s.unattended?.enabled&&!s.unattended?.task_id&&(!s.sim||s.sim.state==='ended');
   const staleAssistant=task?.assistant_id&&!s.assistants?.some(a=>a.id===task.assistant_id&&
     a.revision===task.assistant_revision&&matchingAssistant(a,task));
-  const blocked=!idle||task?.active>0?(demo?'请先在现场结束当前演练并保存结果。':'请先在现场核实手机已挂机，登记当前通话结果，结束模拟或批次后重新检查。'):
+  const blocked=s.dispatch_review?'请先核实上次拨号。':!idle||task?.active>0?(demo?'请先在现场结束当前演练并保存结果。':'请先在现场核实手机已挂机，登记当前通话结果，结束模拟或批次后重新检查。'):
     staleAssistant?'任务助手已失效，请重新选择助手。':
     !matchesModel?'任务模型与设备设置不一致。请先核对设备设置。':
     !article?'原文章版本已停用或更新，请重新选择文章。':
@@ -184,10 +184,10 @@ export default function Tasks({s,go,notify,refresh,initialId,openFollowup,openCa
       for(const row of result.recipients){
         const prior=merged.get(row.contact_id);
         if(!prior&&merged.size>=limit){overflow++;continue;}
-        merged.set(row.contact_id,{...row,status:'pending',permission:'allowed',...prior,params:{...row.params,...prior?.params}});
+        merged.set(row.contact_id,{...prior,...row,status:row.permission==='pending'?'blocked':'pending',params:{...row.params,...prior?.params}});
       }
       setTask({...task,recipients:[...merged.values()]});setDirty(true);clearReview();
-      setReport('客户库新增 '+result.added+' 人，重复 '+result.duplicate+' 条，停联 '+result.blocked+' 条，无效 '+result.invalid+
+      setReport('客户库新增 '+result.added+' 人，重复 '+result.duplicate+' 条，许可待核实 '+(result.pending||0)+' 人，停联 '+result.blocked+' 条，无效 '+result.invalid+
         ' 条。'+(overflow?'已达上限，另有 '+overflow+' 人未加入任务。':'')+
         (result.missing?.length?'缺少表头 '+result.missing.join('、')+'，请补齐字段。':''));
       await refresh();
@@ -288,7 +288,7 @@ export default function Tasks({s,go,notify,refresh,initialId,openFollowup,openCa
               {running&&<><Btn onClick={()=>go('live')} icon={PhoneCall}>回到现场</Btn>
                 {!demo&&<Btn kind="danger" disabled={busy||loading} icon={Pause} onClick={()=>stop(true)}>暂停任务</Btn>}</>}
               {!running&&task.id&&<Btn kind="quiet" icon={Copy} disabled={busy||loading||dirty} onClick={()=>copy(false)}>复制任务</Btn>}
-              {(draft||paused)&&task.id&&<Btn kind="quiet" disabled={busy||loading||!!task.active} onClick={()=>stop(false)}>取消任务</Btn>}
+              {(draft||paused)&&task.id&&<Btn kind="quiet" disabled={busy||loading||!!task.active||!!task.unresolved} onClick={()=>stop(false)}>取消任务</Btn>}
               {paused&&!!task.active&&<Btn icon={PhoneCall} onClick={()=>go('live')}>核实当前通话</Btn>}
               {draft&&<Btn icon={Save} disabled={busy||loading||(!dirty&&!!task.id)} onClick={()=>run(async()=>{
                 await save(task);notify('草稿已保存。');
@@ -315,7 +315,7 @@ export default function Tasks({s,go,notify,refresh,initialId,openFollowup,openCa
             <span>{demo?'本机演练 · 不连接手机':!matchesModel?'设备当前使用 '+models[s.settings.dialogue_provider||'ark']:busy?'正在处理…':
               task.scheduled_day<s.date?'已过计划日期，今天可重新检查后确认':paused?'仅恢复未拨客户':task.scheduled_day+'　·　'+models[task.dialogue_provider]}</span>
             {!demo&&!matchesModel&&<Btn kind="quiet" disabled={busy} onClick={()=>navigate('settings')}>设备设置</Btn>}
-            {tab!=='review'&&<Btn kind="primary" disabled={busy||loading||(paused&&!!task.active)} icon={draft&&tab==='form'?ArrowRight:ListChecks}
+            {tab!=='review'&&<Btn kind="primary" disabled={busy||loading||(paused&&(!!task.active||!!s.dispatch_review))} icon={draft&&tab==='form'?ArrowRight:ListChecks}
               onClick={()=>changeTab(draft&&tab==='form'?'contacts':'review')}>
               {draft&&tab==='form'?'选择客户':paused?'恢复前检查':'下一步'}</Btn>}
           </footer>}

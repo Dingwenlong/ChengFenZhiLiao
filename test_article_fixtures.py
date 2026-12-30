@@ -23,14 +23,14 @@ def allow_sample_contacts(svc, count=2):
     path.write_text('姓名,手机号\n'+'\n'.join(rows), encoding='utf-8-sig')
     svc.call('import_file', dict(kind='contacts', path=str(path)))
     for i in range(1, count+1):
-        svc.call('permission', dict(contact_id=i, permission='allowed', evidence='测试预约'))
+        svc.call('permission', dict(contact_id=i, permission='allowed', evidence='测试预约',scope='both'))
     return article_tasks(svc.db, range(1, count+1), book=svc.articles, runs=svc.article_runs)
 
 
 def begin_task(svc, task, mode='manual'):
     qid, person, number, purpose, revision = task
     target = (person, number, purpose)
-    return svc._start_call(qid, mode, purpose=='notice', revision, expected_target=target)['call_id']
+    return svc._start_call(qid, mode, True, revision, expected_target=target)['call_id']
 
 
 class SyntheticDevice:

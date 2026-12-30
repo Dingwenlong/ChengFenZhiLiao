@@ -18,6 +18,18 @@ function ArticleEditor({initial, onBack, saved}) {
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const manualPurpose = useRef(Boolean(initial.id || initial.body));
   const formLock = useRef(false);
+  const bodyInput = useRef(null);
+  function addFaq() {
+    const field=bodyInput.current;
+    const at=field.selectionStart || draft.body.length;
+    const before=draft.body.slice(0,at).trimEnd()+'\n\n【问答】\n';
+    set('body',before+draft.body.slice(at).trimStart());
+    requestAnimationFrame(()=>{
+      if(bodyInput.current!==field)return;
+      field.focus();
+      field.setSelectionRange(before.length,before.length);
+    });
+  }
   const tooLong = draft.body.length > 60000 && Array.from(draft.body).length > 60000;
   function set(key,value) {setDraft(old => ({...old,[key]:value}));}
   useEffect(()=>{
@@ -52,8 +64,12 @@ function ArticleEditor({initial, onBack, saved}) {
         <option value="product">产品介绍</option><option value="notice">消息通知</option>
       </select></Field></div>
     {initial.warnings?.map((warning,i)=><p role="alert" className="article-warning" key={i}>{warning}</p>)}
-    <Field label="原文预览" note="可直接校正提取的文字。预约时间等专属信息可写作 {{预约时间}}，拨前按客户填写。">
-      <textarea aria-label="原文预览" aria-invalid={tooLong} required rows={13} value={draft.body} placeholder="在这里粘贴文章正文"
+    {draft.purpose==='notice' && <div className="article-bar">
+      <span className="source">默认全文必播。「【问答】」下方仅供追问时使用。</span>
+      <Btn type="button" kind="quiet" disabled={!draft.body.trim()||draft.body.includes('【问答】')} onClick={addFaq}>插入问答分隔行</Btn>
+    </div>}
+    <Field label="原文预览" note={draft.purpose==='notice'?'用 {{预约时间}} 等字段区分客户。含标题、开场及替换值的必播内容限 1950 字。':'价格有效期请写完整年月日。限时优惠请写明起止日期。'}>
+      <textarea ref={bodyInput} aria-label="原文预览" aria-invalid={tooLong} required rows={13} value={draft.body} placeholder="在这里粘贴文章正文"
         onChange={e=>{const body=e.target.value;setDraft(old=>({...old,body,purpose:manualPurpose.current?old.purpose:''}));}}/>
     </Field>
     {tooLong && <p role="alert" className="article-warning">正文超过 60,000 字，请按事项拆分再启用。</p>}

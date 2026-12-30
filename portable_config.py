@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 import voices
+import credential_store
 
 
 FILENAME = '成分知了配置.json'
@@ -64,7 +65,7 @@ def _unique_fields(pairs):
     return values
 
 
-def load(path):
+def load(path, *, warnings=None):
     """Return effective settings. Empty template credentials do not mask environment credentials."""
     try:
         with Path(path).open('rb') as f:
@@ -80,8 +81,23 @@ def load(path):
     if not isinstance(values, dict):
         raise ValueError('便携配置应为 JSON 对象。')
     version = values.pop('schema_version', 1)
-    if type(version) is not int or version != 1:
+    if type(version) is not int or version not in (1,2):
         raise ValueError('该便携配置版本与当前程序不兼容。')
+    if version == 2:
+        encrypted = values.pop('protected_keys',None)
+        if (not isinstance(encrypted,dict) or not encrypted.keys() <= SECRETS
+                or any(values.get(k) for k in SECRETS)):
+            raise ValueError('受保护的服务密钥配置无效。')
+        for field, blob in encrypted.items():
+            if not isinstance(blob,str) or not blob:
+                raise ValueError('受保护的服务密钥配置无效。')
+            try:
+                values[field] = credential_store.unseal(field,blob)
+            except (OSError,ValueError):
+                if warnings is not None and not warnings:
+                    warnings.append('当前 Windows 用户无法读取部分密钥，请重新填写后保存。普通设置仍可使用。')
+    elif warnings is not None and any(values.get(k) for k in SECRETS):
+        warnings.append('此旧版配置含明文密钥。保存设置后将启用 Windows 用户保护。')
     # Version 1 files can contain the retired model selection and its credential.
     values.pop('inference_provider', None)
     values.pop('openai_key', None)
@@ -92,6 +108,12 @@ def load(path):
 
 def _encode(values):
     document = {'schema_version': 1, **_validated(values)}
+    if any(values.get(k) for k in SECRETS):
+        document.update(schema_version=2,protected_keys={})
+        for field in sorted(SECRETS):
+            if values.get(field):
+                document['protected_keys'][field] = credential_store.seal(field,values[field])
+                document[field] = ''
     return (json.dumps(document, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
 
 

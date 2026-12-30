@@ -171,6 +171,10 @@ class OutreachTests(unittest.TestCase):
         self.assertEqual(len(result['recipients']),49)
         self.assertEqual(result['recipients'][1]['params']['预约时间'],'周末第3场')
         t=self.rpc('task_save',{**self.params(),'recipients':result['recipients']})
+        self.assertEqual(result['pending'],48)
+        self.assertEqual(self.rpc('task_check',key(t))['count'],1)
+        self.s.op_grant_contacts([r['contact_id'] for r in result['recipients'] if r['permission']=='pending'],
+                                 'notice','模拟回访许可记录',True)
         self.assertEqual(self.rpc('task_check',key(t))['count'],49)
         self.assertFalse(self.s.db.calls())
         self.assertFalse(self.case.dials)
@@ -251,8 +255,19 @@ class OutreachTests(unittest.TestCase):
         try:
             paused=reopened.op_task_get(t['id'])
             self.assertEqual(paused['state'],'paused')
-            self.assertEqual(paused['recipients'][0]['outcome'],'interrupted')
+            self.assertEqual(paused['recipients'][0]['outcome'],'dispatch_pending')
             self.assertEqual(paused['recipients'][0]['call_id'],call_id)
+            other,person,number,kind,stamp=rows[1]
+            with self.assertRaisesRegex(ValueError,'核实'):
+                reopened.db.start_call(other,scope_checked=True,revision=stamp,expected_target=(person,number,kind))
+            with self.assertRaisesRegex(ValueError,'核实'):
+                reopened.call('unattended_start',dict(article_token='old',caller_name='预约中心',notice_scope_checked=True))
+            with self.assertRaisesRegex(ValueError,'核实'):
+                reopened.op_task_check(**key(paused))
+            with self.assertRaisesRegex(ValueError,'核实'):
+                reopened.op_task_cancel(**key(paused))
+            reopened.call('resolve_dispatch',dict(call_id=call_id,outcome='no_answer',phone_checked=True))
+            paused=reopened.op_task_get(t['id'])
             self.assertEqual(reopened.op_task_check(**key(paused))['count'],1)
             reopened.op_task_cancel(**key(paused))
             self.assertEqual(reopened.op_task_get(t['id'])['state'],'cancelled')
@@ -304,7 +319,7 @@ class OutreachTests(unittest.TestCase):
         held=self.detail(task)
         self.assertEqual(held['recipients'][1]['params'],{})
         self.assertEqual(held['blocked'],2)
-        self.s.op_permission(1,'allowed','已重新确认')
+        self.s.op_permission(1,'allowed','已重新确认', 'both')
         self.assertEqual(self.detail(task)['recipients'][0]['params'],self.fields)
         self.assertEqual(self.rpc('task_check',key(held))['count'],1)
 
@@ -312,14 +327,87 @@ class OutreachTests(unittest.TestCase):
         task=self.draft(1)
         rows,_=self.s.tasks.schedule(self.s.tasks.runs,self.check(task)['token'],'ark','预约中心',False,'',True,task)
         qid,cid,phone,purpose,signature=rows[0]
-        self.s.db.start_call(qid,scope_checked=True,revision=signature,expected_target=(cid,phone,purpose))
+        call_id=self.s.db.start_call(qid,scope_checked=True,revision=signature,expected_target=(cid,phone,purpose))
         self.s.tasks.settle(task['id'],'人工接管')
         self.assertEqual(self.detail(task)['state'],'paused')
         reopened=Service(self.s.folder)
         try:
             closed=reopened.op_task_get(task['id'])
-            self.assertEqual((closed['state'],closed['done'],closed['pending']),('completed',1,0))
-            self.assertEqual(closed['recipients'][0]['outcome'],'interrupted')
+            self.assertEqual((closed['state'],closed['done'],closed['unresolved']),('paused',0,1))
+            self.assertIn('待核实',closed['message'])
+            self.assertEqual(reopened.op_snapshot()['dispatch_review']['call_id'],call_id)
+            args=dict(call_id=call_id,outcome='not_dispatched',phone_checked=True)
+            with self.assertRaises(ValueError):
+                reopened.call('resolve_dispatch',{**args,'phone_checked':False})
+            with self.assertRaises(ValueError):
+                reopened.call('resolve_dispatch',{**args,'call_id':True})
+            reopened.call('resolve_dispatch',args)
+            with self.assertRaises(ValueError):
+                reopened.call('resolve_dispatch',args)
+            fresh=reopened.op_task_get(task['id'])
+            self.assertEqual((fresh['state'],fresh['done'],fresh['pending']),('paused',0,1))
+            self.assertEqual(fresh['recipients'][0]['params'],self.fields)
+            self.assertTrue(reopened.op_task_check(**key(fresh))['token'])
+            self.assertEqual(reopened.op_activity()['stats']['total'],0)
+            self.assertIsNone(reopened.op_snapshot()['dispatch_review'])
+            self.assertEqual(reopened.db.get_call(call_id)['phone_disconnect_cause'],'not_dispatched')
         finally:
             reopened.op_shutdown(True)
+        self.assertFalse(self.case.dials)
+
+    def test_dispatch_review_survives_restart_and_does_not_release_a_known_dial(self):
+        task=self.draft(1)
+        rows,_=self.s.tasks.schedule(self.s.tasks.runs,self.check(task)['token'],'ark','预约中心',False,'',True,task)
+        qid,cid,phone,purpose,signature=rows[0]
+        ident=self.s.db.start_call(qid,scope_checked=True,revision=signature,expected_target=(cid,phone,purpose))
+        self.s.db.mark_phone(ident,'active')
+        for _ in range(2):
+            reopened=Service(self.s.folder)
+            self.addCleanup(reopened.op_shutdown,True)
+            self.assertTrue(reopened.op_snapshot()['dispatch_review']['connected'])
+        for outcome in ('not_dispatched','no_answer','busy','invented'):
+            with self.assertRaises(ValueError):
+                reopened.call('resolve_dispatch',dict(call_id=ident,outcome=outcome,phone_checked=True))
+        reopened.call('resolve_dispatch',dict(call_id=ident,outcome='remote_hangup',phone_checked=True))
+        self.assertEqual(reopened.op_activity()['stats']['remote_hangup'],1)
+        self.assertEqual(reopened.op_task_get(task['id'])['state'],'completed')
+        self.assertFalse(self.case.dials)
+
+    def test_recovered_dial_preserves_original_day_without_inventing_an_answer(self):
+        task=self.draft(1)
+        rows,_=self.s.tasks.schedule(self.s.tasks.runs,self.check(task)['token'],'ark','预约中心',False,'',True,task)
+        qid,cid,phone,purpose,signature=rows[0]
+        ident=self.s.db.start_call(qid,scope_checked=True,revision=signature,expected_target=(cid,phone,purpose))
+        with self.s.db._db(write=True) as db:
+            db.execute("UPDATE calls SET started_at='2020-01-02T23:59:57+08:00' WHERE id=?",(ident,))
+        reopened=Service(self.s.folder)
+        self.addCleanup(reopened.op_shutdown,True)
+        reopened.call('resolve_dispatch',dict(call_id=ident,outcome='unknown_end',phone_checked=True))
+        self.assertEqual(reopened.op_activity()['stats']['total'],0)
+        stats,_=reopened.db.today_activity('2020-01-02')
+        self.assertEqual((stats['total'],stats['connected'],stats['no_answer'],stats['remote_hangup']),(1,0,0,0))
+        self.assertEqual(reopened.op_task_get(task['id'])['state'],'completed')
+        for invalid in ('not_dispatched','unknown_end'):
+            with self.assertRaises(ValueError):
+                reopened.call('resolve_dispatch',dict(call_id=ident,outcome=invalid,phone_checked=True,correct_end=True))
+        reviewed=dict(call_id=ident,outcome='remote_hangup',phone_checked=True,correct_end=True)
+        reopened.call('resolve_dispatch',reviewed)
+        stats,_=reopened.db.today_activity('2020-01-02')
+        self.assertEqual((stats['total'],stats['connected'],stats['remote_hangup']),(1,1,1))
+        with self.assertRaises(ValueError):
+            reopened.call('resolve_dispatch',reviewed)
+        self.assertFalse(self.case.dials)
+
+    def test_release_does_not_restore_a_blocked_recipient(self):
+        task=self.draft(1)
+        rows,_=self.s.tasks.schedule(self.s.tasks.runs,self.check(task)['token'],'ark','预约中心',False,'',True,task)
+        qid,cid,phone,purpose,signature=rows[0]
+        ident=self.s.db.start_call(qid,scope_checked=True,revision=signature,expected_target=(cid,phone,purpose))
+        reopened=Service(self.s.folder)
+        self.addCleanup(reopened.op_shutdown,True)
+        reopened.op_permission(1,'blocked','客户停联')
+        reopened.call('resolve_dispatch',dict(call_id=ident,outcome='not_dispatched',phone_checked=True))
+        closed=reopened.op_task_get(task['id'])
+        self.assertEqual((closed['pending'],closed['blocked'],closed['done']),(0,1,0))
+        self.assertFalse(reopened.db.queue())
         self.assertFalse(self.case.dials)

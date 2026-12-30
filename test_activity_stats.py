@@ -125,7 +125,7 @@ class ActivityTests(unittest.TestCase):
                 for op in ('delete_media','confirm_sale'):
                     with self.subTest(op=op), self.assertRaisesRegex(ValueError,'历史'):
                         svc.call(op,dict(call_id=1))
-                svc.call('permission', dict(contact_id=1, permission='allowed', evidence='本次联系许可'))
+                svc.call('permission', dict(contact_id=1, permission='allowed', evidence='本次联系许可',scope='notice'))
             finally:
                 svc.op_shutdown(True)
             self.assertEqual((original/'calls.sqlite3').read_bytes(), original_bytes)
@@ -146,7 +146,7 @@ class ActivityTests(unittest.TestCase):
             checked = svc.op_article_check(article['id'], [dict(contact_id=1,params={'地点':'新门店'})])
             task, = svc.article_runs.activate(checked['token'])
             cid = begin_task(svc,task)
-            svc.op_finish('connected',notice_result=dict(action='confirm',quote='我已收悉'))
+            svc.op_finish('connected',notice_result=dict(action='confirm',quote='我已收悉',manual_delivery=True))
             detail = svc.op_call_detail(cid)
             self.assertFalse(detail['call']['historical'])
             self.assertEqual(detail['article']['confirmed_quote'],'我已收悉')

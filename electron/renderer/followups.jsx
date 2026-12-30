@@ -130,7 +130,7 @@ function TaskRow({row, dialog, openCall}) {
   function finish(status) {
     const done=status==='done';
     dialog({title:done?'完成跟进':'取消跟进',confirm:done?'确认完成':'确认取消',danger:!done,
-      hint:person(row)+'　'+localTime(row.due_at)+' · '+kinds[row.kind],
+      hint:person(row)+'　'+localTime(row.due_at)+' · '+kinds[row.kind]+(done&&row.call_id?'。业务结果未确认的通话将回到待复盘列表。':''),
       fields:[{key:'result',label:done?'跟进结果（可选）':'取消原因（可选）',type:'area',note:'最多 500 字'}],
       submit:v=>request('crm_close',{followup_id:row.id,status,result:v.result})});
   }

@@ -19,12 +19,13 @@ class CrmTests(unittest.TestCase):
         self.db = self.s.db
         self.call = self.s.call
         self.db._import_rows([('姓名','手机号'), ('虚构甲','13800000001'), ('虚构乙','13800000002')], '测试')
+        self.db.grant_contacts([1,2],'both','虚构联系许可',True)
         self.reminder = dict(contact_id=1, kind='callback', due_at='2027-03-01T10:00', note='核实办理时间', confirmed=True)
 
     def article_call(self, purpose='product', outcome='connected', contact=1):
         article = self.s.op_article_publish('预约服务', '请携带预约凭证到东区门店。', purpose)
         (qid, _, phone, _, revision), = article_tasks(self.db, [contact], article=article)
-        cid = self.db.start_call(qid, revision=revision, scope_checked=purpose=='notice',
+        cid = self.db.start_call(qid, revision=revision, scope_checked=True,
                                  expected_target=(contact,phone,purpose))
         if outcome=='connected':
             self.db.mark_phone(cid, 'active')
@@ -137,7 +138,7 @@ class CrmTests(unittest.TestCase):
         self.assertEqual(self.s.crm.summary()['review'],1)
         self.call('crm_close',dict(followup_id=follow['id'],status='cancelled'))
         self.assertEqual(self.s.crm.summary()['review'],2)
-        self.call('review_notice',dict(call_id=notification,action='confirm',quote='我已经收到了'))
+        self.call('review_notice',dict(call_id=notification,action='confirm',quote='我已经收到了',manual_delivery=True))
         self.assertEqual(self.call('crm_reviews',{'stage':'notice_confirmed'})['total'],1)
         self.call('crm_review_product',dict(call_id=product,reviewed=True))
         self.assertEqual(self.s.crm.summary()['review'],0)
@@ -148,6 +149,20 @@ class CrmTests(unittest.TestCase):
         self.assertEqual(self.call('crm_reviews',{'stage':'product_won'})['total'],1)
         with self.assertRaises(ValueError):
             self.call('crm_review_product',dict(call_id=notification,reviewed=True))
+
+    def test_completed_reminder_without_business_decision_returns_for_review(self):
+        for purpose in ('notice','product'):
+            cid=self.article_call(purpose)
+            follow=self.call('crm_create',{**self.reminder,'call_id':cid,'basis':self.context(cid)['call']['basis']})
+            self.assertEqual(self.s.crm.summary()['review'],0)
+            self.call('crm_close',dict(followup_id=follow['id'],status='done',result='回拨未接' if purpose=='notice' else ''))
+            self.assertEqual(self.s.crm.summary()['review'],1)
+            self.assertEqual(self.call('crm_reviews',{})['total'],1)
+            if purpose=='notice':
+                self.call('review_notice',dict(call_id=cid,action='confirm',quote='我已收悉',manual_delivery=True))
+            else:
+                self.call('crm_review_product',dict(call_id=cid,reviewed=True))
+            self.assertEqual(self.s.crm.summary()['review'],0)
 
     def test_erase_or_revoke_purges_all_linked_notes_and_invalidates_stale_dialog(self):
         for revoke in (False, True):

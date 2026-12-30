@@ -1,10 +1,14 @@
 """One explicitly started, finite batch of today's already authorized phone tasks."""
 import threading
 import time
+from math import ceil
 from datetime import date
 
 import unattended_consent
 import voices
+
+
+HANDOFF_TIMEOUT=20
 
 
 class Handset:
@@ -24,6 +28,51 @@ class Handset:
         self.bound=False
         self.release_uncertain=False
         self.automation_interrupted=False
+        self.handoff_deadline=0.
+        self.handoff_releasing=False
+
+    @property
+    def handoff_remaining(self):
+        return max(0,ceil(self.handoff_deadline-time.monotonic()))
+
+    def offer_handoff(self,service,cid):
+        if (self.handoff_deadline or self.handoff_releasing or self.automation_interrupted
+                or not self.live or service.active!=cid or service.handset is not self):
+            return
+        self.handoff_deadline=time.monotonic()+HANDOFF_TIMEOUT
+        text=f'等待坐席接管，{self.handoff_remaining} 秒内无人接管将结束本通，任务已暂停。'
+        service.db.log('handoff',text,cid)
+        service.notify('handoff',text)
+
+    def poll_handoff(self,service,cid):
+        """Called by the phone watchdog under the service lock, independent of Batch."""
+        if not self.handoff_deadline:return
+        if self.handoff_remaining and not self.automation_interrupted:return
+        self.handoff_deadline=0.
+        if (service.active!=cid or service.handset is not self or self.stop.is_set() or service.closed):
+            return
+        if self.live and self.hangup_available and not self.automation_interrupted:
+            # _hangup checks the selected phone and polls the original binding again.
+            try:
+                self.handoff_releasing=True
+                if service._hangup(cid):
+                    service.db.log('handoff','无人接管，已请求挂机，等待手机回报。',cid)
+                    return
+            except (OSError,RuntimeError,ValueError):
+                pass
+            self.handoff_releasing=self.pending
+        service.notify('handoff','无法核实当前线路，请在手机上核对并结束本通。任务保持暂停。')
+
+    def finish_handoff(self,service,cid):
+        if not (self.handoff_deadline or self.handoff_releasing):return
+        requested=self.handoff_releasing
+        self.handoff_deadline=0.
+        self.handoff_releasing=False
+        if self.automation_interrupted or service.active!=cid or service.handset is not self:return
+        call=service.db.get_call(cid)
+        follow_up={'action':'follow_up'} if call['purpose']=='notice' else None
+        service.op_finish('connected' if requested else 'unknown_end',notice_result=follow_up)
+        service.db.log('handoff','转接未完成，手机已断开，请跟进本通。',cid)
 
     @property
     def fresh(self):
@@ -112,6 +161,7 @@ class Batch:
                 s.op_bot_stop()
                 if s.active and self.keep_line:
                     s.voice_phase='handoff'
+                    if s.handset:s.handset.offer_handoff(s,self.call_id)
                 try:s.op_record_stop()
                 except Exception:pass
                 # Never advance after an uncertain dispatch or radio state.
@@ -137,7 +187,7 @@ class Batch:
                 if not h:raise ValueError('手机观察已失效，请核对当前通话。')
                 if h.state=='disconnected':
                     c=s._current()
-                    outcome=result or ('connected' if c['connected_at'] else 'interrupted')
+                    outcome=result or 'unknown_end'
                     if outcome=='no_answer' and c['connected_at']:outcome='connected'
                     s.op_finish(outcome,converted=False)
                     self.call_id=None

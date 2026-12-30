@@ -208,7 +208,7 @@ function Settings({s,act,notify}) {
               <p className="settings-caption">本机清禾征得同意后，Google 处理原始来话音频和文章标准段落。专属字段在本机填写并播报。试问使用本地规则，模拟通话可单独授权连接 Gemini。</p>
             </>:<>
               {keyField('ark_key','方舟标准 API Key',cfg.has_ark_key,true,'用于文章问答和已获授权的通话要点分析。')}
-              <p className="settings-caption">来话转为文字后，由方舟 DeepSeek 根据文章作答，再用所选音色播报。手动输入的服务密钥随便携配置明文保存。</p>
+              <p className="settings-caption">来话转为文字后，由方舟 DeepSeek 根据文章作答，再用所选音色播报。已保存的密钥由当前 Windows 用户保护。</p>
               <Field label="通话中的来话识别">
                 <select aria-label="通话中的来话识别" disabled={Boolean(s.bot)} value={cfg.asr_provider}
                   onChange={e=>change('asr_provider',e.target.value)}>
@@ -269,7 +269,7 @@ function Settings({s,act,notify}) {
           </Section>
           <Section id="block-data" title="本地资料">
             <div className="settings-full"><h3>便携配置</h3><p className="path">{s.settings.portable_path}</p>
-              <p className="settings-note">Gemini 密钥不会写入文件。其他手动输入的密钥将以明文保存，请仅在受信任的设备间传递。</p>
+              <p className="settings-note">Gemini 密钥不会写入文件。普通设置可随程序复制。更换电脑或 Windows 用户后，请重新填写服务密钥。</p>
               {s.settings.portable_error&&<p role="alert" className="error-inline">{s.settings.portable_error}</p>}
             </div>
             <div className="settings-full"><h3>客户库与录音</h3><p className="path">{s.data_dir}</p>

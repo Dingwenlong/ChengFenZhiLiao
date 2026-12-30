@@ -2,6 +2,7 @@ import React from 'react';
 import {CalendarPlus, Trash2, Volume2} from 'lucide-react';
 import {Badge, Btn, localTime, mask, names, outcome, request} from './shared';
 import {Citations} from './articles';
+import {dispatchDialog} from './dispatch-review';
 
 const events={started:'开始播报',played:'播报完成',interrupted:'播报中断',ack:'客户答复',preview:'文字预演'};
 
@@ -17,7 +18,7 @@ function ArticleTurns({turns, active}) {
 export default function ArchiveDetail({detail, s, act, dialog, openFollowup}) {
   const {call:c, article, notice:receipt, notice_turns, sdk_turns, audit} = detail;
   const busy = s.processing?.includes(c.id);
-  const active = c.outcome === 'active';
+  const active = c.outcome === 'active' || c.outcome === 'dispatch_pending';
   const gemini = c.inference_provider === 'gemini_live';
   const editable = Boolean(article) && !c.historical;
   const contact = s.contacts?.find(person=>person.id===c.contact_id);
@@ -34,12 +35,17 @@ export default function ArchiveDetail({detail, s, act, dialog, openFollowup}) {
   }
   function review() {
     const options = [['follow_up','需跟进']];
+    const needsSupplement=!article.played_at&&!article.manual_delivery_at;
     if (c.connected_at) options.push(['confirm','坐席确认客户已收悉']);
     dialog({title:'核对通知结果', fields:[
       {key:'action', label:'处理结果', type:'select', initial:'follow_up', options},
+      {key:'manual_delivery',type:'checkbox',required:true,
+        label:article.delivery_mode==='demo'?'已模拟人工补告全部必播内容':'坐席已向客户补告全部必播内容',
+        when:v=>v.action==='confirm'&&needsSupplement},
       {key:'quote', label:'核实的客户答复', type:'area', required:true,
-        initial:article.confirmed_quote || article.suggested_quote || '', when:v => v.action === 'confirm'}],
-      submit:v => request('review_notice', {call_id:c.id, action:v.action, quote:v.quote || ''})});
+        initial:needsSupplement?'':article.confirmed_quote || article.suggested_quote || '', when:v => v.action === 'confirm'}],
+      submit:v => request('review_notice', {call_id:c.id, action:v.action, quote:v.quote || '',
+        manual_delivery:v.action==='confirm'&&needsSupplement&&!!v.manual_delivery})});
   }
   function confirmSale() {
     dialog({title:'确认本通已成交', hint:'核对客户和订单后，成交将计入此次拨打的统计。',
@@ -58,6 +64,9 @@ export default function ArchiveDetail({detail, s, act, dialog, openFollowup}) {
         {c.converted === 1 && <Badge value="done" text="已成交"/>}</div>
     </div>
     <div className="flow-actions">
+      {!c.historical && c.outcome==='unknown_end' && <Btn disabled={!!s.active||!!s.unattended?.enabled}
+        onClick={()=>dispatchDialog(dialog,{call_id:c.id,name:c.name,phone:c.phone,started_at:c.started_at,
+          dialed:!!c.dialed_at,connected:!!c.connected_at},true)}>核实结束原因</Btn>}
       {editable && !active && c.dialed_at && article.body && openFollowup &&
         <Btn kind="primary" icon={CalendarPlus} disabled={postPaused||contact?.permission!=='allowed'}
           title={postPaused?'授权待复核':contact?.permission!=='allowed'?'客户已停联或许可待确认':'查看原话与跟进建议'}
@@ -77,6 +86,9 @@ export default function ArchiveDetail({detail, s, act, dialog, openFollowup}) {
       <details><summary>本通使用的原文</summary><p className="article-prose">{article.body||'原文已清除'}</p></details>
       <ArticleTurns turns={article.turns||[]} active={active}/>
       {article.purpose==='notice'&&<div className="article-review">
+        <p>{article.played_at?'必播内容已播完　'+localTime(article.played_at):
+          article.delivery_mode==='legacy'?'历史记录 · 未核实完整播报':article.delivery_mode==='demo'?'文字预演 · 未向电话播报':'必播内容未播完'}</p>
+        {article.manual_delivery_at&&<p>{article.delivery_mode==='demo'?'模拟人工补告':'坐席已补告'}　{localTime(article.manual_delivery_at)}</p>}
         <p>{article.confirmed_at?'已确认收悉':article.follow_up?'需跟进':article.suggested_quote?'待坐席核实收悉':'尚未确认收悉'}</p>
         {article.suggested_quote&&<p>客户答复　{article.suggested_quote}</p>}
         {article.confirmed_at&&<p>坐席确认　{localTime(article.confirmed_at)}　{article.confirmed_quote}</p>}

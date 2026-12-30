@@ -3,13 +3,14 @@ import copy
 import json
 import re
 import threading
+import unicodedata
 import uuid
 from datetime import date
 from dataclasses import dataclass, replace
 
 from ai_service import ARK_CHAT, ARK_MODEL, _complete
 from answer_rules import _decline_kind, _explicit_withdrawal, _utterance
-from article_book import TOKEN, article_fields
+from article_book import FAQ_MARKER, TOKEN, article_fields, notice_boundary
 
 
 ACK = {'收到','收到了','我收到了','知道了','我知道了','明白了','我已知悉','我确认收到','好的我知道了','好的收到了','好的知道了'}
@@ -50,6 +51,12 @@ _DEADLINE = re.compile(r'(?:截止(?:到|至|日期|时间)?|截至|有效(?:期
 _END_DATE = re.compile(r'(?:' + _DEADLINE.pattern + r'|[至到]\s*)' + _DATE)
 _START_DATE = re.compile(r'(?:生效日(?:期)?|开始(?:日期|时间)|自|从)[：:\s]*(?:为|是)?[：:\s]*'+_DATE)
 _DATE_RANGE = re.compile(_DATE+r'\s*(?:至|到|[~～—–-])\s*'+_DATE)
+_CALENDAR_DATE = re.compile(_DATE)
+_LIMITED_TIME = re.compile(
+    r'活动(?:时间|日期|期间)|有效期|单日|当日|当天|限时|(?:今|明|后|昨)天|今日|明日|本周|下周|周末|周[一二三四五六日]|'
+    r'月底|月末|年末|本月|下月|本年|今年|明年|节假日|限.{0,8}(?:日期|期间)|'
+    r'(?:\d{1,4}|[〇零一二三四五六七八九十]+)(?:月|日|号)|\d{4}[-/.]\d')
+_TIME_OF_DAY = re.compile(r'\d{1,2}[:：]\d{2}|[0-9零一二三四五六七八九十两]+(?:点(?![零一二三四五六七八九])|时)|上午|下午|晚上')
 _PRICE_FILLER = re.compile(
     r'(?:请问一下|想了解一下|想问一下|请问|想了解|想知道|我想问|想问|问一下|麻烦告诉我|能告诉我|请告诉我|'
     r'我问的?是?|我是|如果我是|那如果是|我不是|没有|不是|无会员|作为|那种|这个|这款|这件|这只|这款产品|这个产品|'
@@ -95,9 +102,10 @@ def _labels(text):
 
 def _price_in_force(text, today=None):
     today = today or date.today()
+    text = unicodedata.normalize('NFKC', text)
     # Comparing absolute calendar dates is safe. A bare “截至月底/12月31日” has no
     # unambiguous year/month of validity and must not be offered as a current price.
-    if re.search(r'已(?:结束|到期|过期|失效|作废)|旧版价格|历史售价',text):
+    if re.search(r'已(?:结束|到期|过期|失效|作废)|旧版价格|历史售价',text) or _TIME_OF_DAY.search(text):
         return False
     for deadline in _DEADLINE.finditer(text):
         remaining = text[deadline.end():]
@@ -106,18 +114,34 @@ def _price_in_force(text, today=None):
         if deadline[0].strip() == '截止' and re.search(_DATE+r'\s*$', text[:deadline.start()]):
             continue
         return False
-    begin = _START_DATE.findall(text)
-    end = _END_DATE.findall(text)
+    # Resolve every date, including single-day offers, even when the price
+    # and the offer period are in separate paragraphs. Never grant an
+    # unbounded offer on the strength of an empty set of parsed dates.
+    bounds = {}
     for match in _DATE_RANGE.finditer(text):
-        begin.append(match.groups()[:3])
-        end.append(match.groups()[3:])
-    begin.extend(re.findall(_DATE+r'\s*(?:起生效|开始执行|起执行)',text))
-    end.extend(re.findall(_DATE+r'\s*(?:截止|到期|前有效|结束)',text))
+        bounds[match.start(1)] = 'start'
+        bounds[match.start(4)] = 'end'
+    for pattern, bound in ((_START_DATE, 'start'), (_END_DATE, 'end'),
+                           (re.compile(_DATE+r'\s*(?:起生效|开始执行|起执行)'), 'start'),
+                           (re.compile(_DATE+r'\s*(?:截止|到期|前有效|结束)'), 'end')):
+        for match in pattern.finditer(text):
+            bounds.setdefault(match.start(1), bound)
     try:
-        return all(date(*map(int,fields))<=today for fields in begin) and all(
-            today<=date(*map(int,fields)) for fields in end)
+        for match in _CALENDAR_DATE.finditer(text):
+            day = date(*map(int, match.groups()))
+            mode = bounds.get(match.start(), 'day')
+            if (mode != 'end' and today < day) or (mode != 'start' and today > day):
+                return False
     except ValueError:
         return False
+    for clause in re.split(r'[。；;]', text):
+        stripped = _CALENDAR_DATE.sub('', clause)
+        if _LIMITED_TIME.search(clause.replace('限时价','') if _CALENDAR_DATE.search(text) else clause):
+            if clause == stripped and not re.search(r'长期|无固定', clause):
+                return False
+            if re.search(r'(?:\d+|[一二三四五六七八九十]+)(?:月|日|号)|今[日天]|明[日天]|本周|周末|月底', stripped):
+                return False
+    return True
 
 
 def _cells(line):
@@ -126,6 +150,18 @@ def _cells(line):
 
 def _plain(text):
     return re.sub(r'^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)、]\s*)', '', text).replace('**', '').strip()
+
+
+def _scope_name(text):
+    return re.sub(r'\s+', '', unicodedata.normalize('NFKC', _plain(text))).casefold()
+
+
+def _models(text):
+    # Keep model boundaries intact (S1 and S10 are different). A topic like
+    # "防水" alone is not sufficient evidence about a particular model.
+    return {m[0].casefold() for m in re.finditer(
+        r'(?<![a-zA-Z0-9])(?:[a-zA-Z]+[-_]?\d+[a-zA-Z]*|[a-zA-Z]+(?=[款型版]))(?![a-zA-Z0-9])',
+        unicodedata.normalize('NFKC', text))}
 
 
 @dataclass(frozen=True)
@@ -170,6 +206,9 @@ def _passages(body):
     section = ()
     for index, raw in enumerate(lines):
         line = raw.strip()
+        if line == FAQ_MARKER:
+            header = section = ()
+            continue
         if not line:
             header = ()
             continue
@@ -271,7 +310,10 @@ class ArticleDialogue:
     def __init__(self, article, params, *, is_current=lambda: True, lookup=None, record=None, customer_name=''):
         self.article = dict(article)
         self.passages = _passages(article['body'])
+        self.notice_end = notice_boundary(article['body']) if article.get('purpose')=='notice' else None
         self.by_number = {p.number:p for p in self.passages}
+        self.sections = {_scope_name(p.section[1]) for p in self.passages if p.section}
+        self.models = _models(article['body']) | _models(article.get('title',''))
         if not self.passages:
             raise ValueError('文章没有可用于通话的正文。')
         self.params = {}
@@ -291,8 +333,10 @@ class ArticleDialogue:
         self.pending_tier = None
         self.context = []
         self._context_passages = []
+        self._context_notice = False
         self.last_question = ''
         self._last = None
+        self._quoted_on = None
         self._playing = None
         self._lock = threading.RLock()
 
@@ -316,10 +360,13 @@ class ArticleDialogue:
                     end=kind in ('stop','opt_out','handoff'), declined=kind=='opt_out', withdraw=withdraw,
                     article_id=self.article['id'], version=self.article['version'], question=question,
                     citations=citations)
+        if self.notice_end and kind=='intro':
+            plan['notice_delivery'] = True
         if quote:
             plan['quote'] = quote
         with self._lock:
             self._last = copy.deepcopy(plan)
+            self._quoted_on = None
         return plan
 
     def _expand(self, text):
@@ -335,7 +382,7 @@ class ArticleDialogue:
             if (p.section and p.section != price.section) or self._has_price(p):
                 continue
             text = self._expand(p.spoken)
-            if not (CONDITION.search(text) or _DATE_RANGE.search(text)):
+            if not (CONDITION.search(text) or _LIMITED_TIME.search(text) or _CALENDAR_DATE.search(text)):
                 continue
             explicit_tier = _labels(' '.join(re.findall(
                 r'非会员价|会员价|普通价|标准价|活动价|促销价|限时价|优惠价|原价|划线价|常规价|日常价', text)))
@@ -343,12 +390,42 @@ class ArticleDialogue:
                 terms.append(p)
         return terms
 
+    def _scope_allows(self, chosen, question):
+        if self.article['purpose'] != 'product' or not question or _utterance(question) in REPEAT:
+            return True
+        requested = _models(question)
+        title_models = _models(self.article['title'])
+        if len(requested) > 1 or requested - self.models or (len(self.models)>1 and not requested):
+            return False
+        sections = {s for s in self.sections if s and s in _scope_name(question)
+                    and (not _models(s) or _models(s)==requested)}
+        for p in chosen:
+            heading = _scope_name(p.section[1]) if p.section else ''
+            passage_models = _models(p.spoken) | _models(heading)
+            if requested and (passage_models or title_models) != requested:
+                return False
+            if heading and sections and heading not in sections:
+                return False
+            if len(self.sections)>1 and heading and not requested and sections != {heading}:
+                return False
+        return True
+
     def _respond(self, chosen, question, prefix='', kind='answer', phrasing=None):
+        # A tier follow-up may omit the model just selected by the customer.
+        scope = self.price_subject if self.price_subject and any(self._has_price(p) for p in chosen) else question
+        if not self._scope_allows(chosen,scope):
+            return self._make('handoff', HANDOFF, question=question)
+        if self.models or len(self.sections)>1:
+            phrasing = None
+        quote_day = None
         for p in chosen:
             if self._has_price(p):
+                quote_day = quote_day or date.today()
                 terms = self._price_terms(p)
                 dates = '。'.join(self._expand(t.spoken) for t in [p, *terms])
-                if not _price_in_force(dates) or any(t not in chosen for t in terms):
+                if p.section:
+                    dates = self._expand(_plain(p.section[1])) + '。' + dates
+                if not _price_in_force(dates,quote_day) or any(t not in chosen for t in terms):
                     return self._make('handoff', HANDOFF, question=question)
         text = phrasing or '。'.join(p.spoken.rstrip('。；;') for p in chosen)
         text = prefix + self._expand(text)
@@ -358,7 +435,11 @@ class ArticleDialogue:
             text += '。'
         self.context = [p.number for p in chosen if not p.source or p.source[0] == self.article['id']]
         self._context_passages = list(chosen)
-        return self._make(kind, text, chosen, question)
+        self._context_notice = bool(self.notice_end and kind=='intro')
+        with self._lock:
+            plan = self._make(kind, text, chosen, question)
+            self._quoted_on = quote_day
+            return plan
 
     def initial(self):
         if not self.can_process():
@@ -367,9 +448,14 @@ class ArticleDialogue:
             return self._stopped_plan('')
         title = self.article['title']
         if self.article['purpose']=='notice':
-            chosen = [p for p in self.passages if TOKEN.search(p.raw) or TIME_FACT.search(p.spoken) or PLACE_FACT.search(p.spoken)]
-            # For a long notice, state the purpose and key details, rather than read the entire document.
-            return self._respond((chosen or self.passages)[:2], '', f'您好，想跟您说一下{title}。', 'intro')
+            # Keep the whole mandatory text in one output operation. No
+            # completion can survive an interrupted, partial or preview turn.
+            chosen = [p for p in self.passages if (p.line or p.number)<self.notice_end]
+            if not chosen:
+                raise ValueError('请补全通知的必播内容。')
+            return self._respond(chosen, '', f'您好，想跟您说一下{title}。', 'intro')
+        if len(self.models)>1 or len(self.sections)>1:
+            return self._make('intro', f'您好，想向您介绍一下{title}。您想先了解哪一款？')
         chosen = next((p for p in self.passages if not self._has_price(p) and p.spoken != title
                        and len(p.spoken)<=180 and not p.raw.startswith('#')), None)
         if chosen:
@@ -384,6 +470,8 @@ class ArticleDialogue:
         self.pending_tier = None
         subject = re.sub(r'^(?:想买|购买|买)', '', _GAPS.sub('',_PRICE_FILLER.sub('',phrase))) or pending_subject
         prices = [p for p in self.passages if self._has_price(p)]
+        if _models(subject):
+            prices = [p for p in prices if self._scope_allows([p],subject)]
         if not prices or RESTRICTED_PRICE.search(phrase):
             return self._make('handoff', HANDOFF, question=question)
         if subject and subject not in _GAPS.sub('',_utterance(self.article['title'])):
@@ -422,8 +510,12 @@ class ArticleDialogue:
         price = prices[0]
         if requested:
             price = price.price_for(requested[0])
-        if len(set(AMOUNT.findall(self._expand(price.spoken))))>1 and len(_labels(price.spoken))<2:
+        if len(set(AMOUNT.findall(self._expand(price.spoken))))>1:
             return self._make('handoff', HANDOFF, question=question)
+        if not subject and (len(self.models)>1 or len(self.sections)>1):
+            self.price_pending = True
+            self.pending_tier = requested[0] if requested else None
+            return self._make('clarify','您想了解哪款产品的价格？',prices,question)
         self.price_subject = subject
         return self._respond(sorted([price,*self._price_terms(price)],key=lambda p:p.number),question,'价格说明是，')
 
@@ -523,6 +615,8 @@ class ArticleDialogue:
                 raise ValueError('本通状态已变化。')
             return plan
         if phrase in REPEAT:
+            if self.notice_end and (phrase == '请重复通知' or self._context_notice):
+                return self.initial()
             if self._context_passages:
                 return self._respond(self._context_passages, question, '好的，')
             return self.initial()
@@ -592,6 +686,8 @@ class ArticleDialogue:
             # The batch may additionally mark an acknowledgment as the last response.
             if not isinstance(plan,dict) or not self._last:
                 return False
+            if self._quoted_on and self._quoted_on != date.today():
+                return False
             if any(plan.get(k)!=v for k,v in self._last.items() if k!='end'):
                 return False
         return self.can_process()
@@ -610,6 +706,7 @@ class ArticleDialogue:
         self.withdrawn = self.withdrawn or shadow.withdrawn
         self.context = list(shadow.context)
         self._context_passages = list(shadow._context_passages)
+        self._context_notice = shadow._context_notice
         self.last_question = shadow.last_question
 
     def authorize(self, plan, mode='voice'):

@@ -82,7 +82,7 @@ class LiveCallTests(unittest.TestCase):
         result = self.s.op_article_check(article['id'], [dict(contact_id=1, params={'姓名':'虚构姓名'})])
         self.assertTrue(result['token'], result['issues'])
         c.ask.side_effect = lambda *args: ('yes','我同意本次通话') if yes else ('no','我拒绝')
-        self.s.call('unattended_start', dict(article_token=result['token'], caller_name='测试门店', record_calls=record))
+        self.s.call('unattended_start', dict(article_token=result['token'], caller_name='测试门店', notice_scope_checked=True, record_calls=record))
         c.wait(lambda: c.watches and c.watches[0].dispatched_once.is_set())
         self.connect.assert_not_called()
         self.watch = c.watches[0]
@@ -125,7 +125,7 @@ class LiveCallTests(unittest.TestCase):
             self.s.call('shutdown', {'force': True})
         else:
             self.watch.report('ended')
-        c.wait(lambda: self.s.db.get_call(self.ident)['ended_at'])
+        if not interrupt:c.wait(lambda: self.s.db.get_call(self.ident)['ended_at'])
         return release
 
     def test_late_withdrawal_blocks_automatic_manual_and_queued_uploads(self):
@@ -157,7 +157,8 @@ class LiveCallTests(unittest.TestCase):
         release.set()
         reopened = test_auto_calls.Service(self.s.folder)
         self.addCleanup(reopened.op_shutdown, True)
-        self.assertEqual(reopened.db.get_call(self.ident)['outcome'], 'interrupted')
+        self.assertEqual(reopened.db.get_call(self.ident)['outcome'], 'dispatch_pending')
+        reopened.call('resolve_dispatch',dict(call_id=self.ident,outcome='connected',phone_checked=True))
         with self.assertRaisesRegex(ValueError, '复核'):
             reopened.call('process', dict(call_id=self.ident, kind='asr'))
         self.transcribe.assert_not_called()
@@ -229,6 +230,15 @@ class LiveCallTests(unittest.TestCase):
         self.case.wait(lambda: self.watch.hangup_sent)
         self.assertEqual(self.s.db.contacts()[0]['permission'],'blocked')
         self.assertTrue(self.peer.closed.wait(3))
+
+    def test_cut_off_final_request_is_checked_locally_before_discarding_audio(self):
+        self.start()
+        self.local='请停止录音'
+        for _ in range(12):
+            self.audio.callback(b'\x20\x06'*640,640,None,None)
+        self.watch.report('ended')
+        self.case.wait(lambda:not self.s.db.get_call(self.ident)['recording_consent'])
+        self.assertFalse(self.s.db.get_call(self.ident)['gemini_consent_at'])
 
     def test_withdrawal_during_pending_response_stops_stream(self):
         self.start()

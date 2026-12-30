@@ -66,7 +66,7 @@ function Knowledge({articles,refs,invalid,change,go}) {
   const pin = item => change([...remove(item.id), {id:item.id,version:item.version,title:item.title}]);
   const available = articles.filter(a=>!invalid.some(r=>r.id===a.id)&&a.title.toLowerCase().includes(query.trim().toLowerCase()));
   return <div className="assistant-knowledge">
-    <p>选择同一用途的文章，任务中指定一篇作为主文章。报价、预约时间和地点以主文章为准，其他文章只补充有明确依据的常见问答。</p>
+    <p>报价、时间和地点以主文章为准。补充问答请在辅助文章中单独写一行「# 主文章标题」，在下方填写适用内容。例如主文章叫「随行杯」，就写「# 随行杯」。</p>
     <div className="assistant-tools">
       <SearchBox v={query} set={setQuery} placeholder="搜索可关联的文章"/>
       <Btn icon={BookOpen} onClick={go}>管理文章</Btn>

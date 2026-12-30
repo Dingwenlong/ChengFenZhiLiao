@@ -15,6 +15,7 @@ INTENTS = ('unknown', 'low', 'medium', 'high', 'customer')
 # Reminders deliberately have no outbound queue entry. Changes of permission,
 # withdrawal and erasure must also work when initiated by the voice worker.
 _SCHEMA = """
+BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS crm_profiles (
     contact_id INTEGER PRIMARY KEY REFERENCES contacts(id),
     tags TEXT NOT NULL, intent TEXT NOT NULL, note TEXT NOT NULL
@@ -47,8 +48,9 @@ BEGIN
     DELETE FROM crm_product_reviews WHERE call_id=NEW.id;
 END;
 
-CREATE VIEW IF NOT EXISTS crm_call_reviews AS
-SELECT r.*, (permission='allowed' AND followup_status IS NULL AND
+DROP VIEW IF EXISTS crm_call_reviews;
+CREATE VIEW crm_call_reviews AS
+SELECT r.*, (permission='allowed' AND followup_status IS NOT 'open' AND
     stage IN ('notice_pending','notice_followup','product_pending')) AS needs_review
 FROM (
     SELECT c.id AS call_id, c.contact_id, c.queue_id, c.purpose, c.started_at, c.outcome,
@@ -70,6 +72,7 @@ FROM (
       AND c.outcome<>'active' AND c.ended_at IS NOT NULL AND c.dialed_at IS NOT NULL
       AND q.article_basis IS NOT NULL AND c.automated_post IS NOT -1
 ) r;
+COMMIT;
 """
 
 
@@ -184,7 +187,7 @@ class Crm:
         with self.store._db() as db:
             person = _contact(db, contact_id)
             profile = db.execute('SELECT * FROM crm_profiles WHERE contact_id=?', (contact_id,)).fetchone()
-            history = db.execute("""SELECT permission, evidence, changed_at FROM permissions_history
+            history = db.execute("""SELECT permission, contact_scope, evidence, changed_at FROM permissions_history
                 WHERE contact_id=? ORDER BY id DESC LIMIT 5""", (contact_id,))
             sources = db.execute("""SELECT call_id,started_at,article_title,outcome FROM crm_call_reviews
                 WHERE contact_id=? ORDER BY call_id DESC""", (contact_id,)) if include_sources else ()

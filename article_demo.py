@@ -22,7 +22,7 @@ def seed_demo(service):
         ['姓名','手机号'], ['林之夏（模拟）','13800000001'], ['周承远（模拟）','13800000002']
     ], '文章演练')
     for contact in service.db.contacts():
-        service.db.set_permission(contact['id'],'allowed','本地虚构演示许可')
+        service.db.set_permission(contact['id'],'allowed','本地虚构演示许可','both')
     product=service.articles.publish('轻行随身杯','轻行随身杯便于随身携带。标准价为 98 元。','product',source='演练手册')
     notice=service.articles.publish('到店提醒','{{姓名}}，您的到店预约时间是{{预约时间}}，地点是{{地点}}。','notice',source='演练手册')
     people=service.db.contacts()

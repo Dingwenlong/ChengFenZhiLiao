@@ -12,6 +12,8 @@ class ConsentDevices:
         self.events=[]
         self.active=False
         self.on_write=lambda: None
+        self.during=[]
+        self.monitor=None
 
     def query_devices(self,device):
         return {'default_samplerate':16000}
@@ -25,6 +27,10 @@ class ConsentDevices:
     def start(self):
         self.active=True
     def write(self,pcm):
+        if self.monitor and self.during:
+            frames,self.during=self.during,[]
+            for level in frames:
+                self.monitor(array('h',[level]*640).tobytes(),640,None,None)
         self.on_write()
         return False
     def stop(self):
@@ -37,6 +43,13 @@ class ConsentDevices:
         self.events.append('close-output')
     def RawInputStream(self,callback,**kw):
         assert kw['device']==7 and not self.active
+        if not self.events or self.events[-1]=='input':
+            self.monitor=callback
+            self.events.append('monitor')
+            class Monitor:
+                def __enter__(self):pass
+                def __exit__(self,*args):pass
+            return Monitor()
         self.events.append('input')
         levels=next(self.utterances)
         class Input:
@@ -64,7 +77,7 @@ class ConsentTests(unittest.TestCase):
     def test_exact_opt_in_after_prompt_is_drained(self):
         result,dev,asr=self.run_ask(['我同意本次通话。'],[self.speech])
         self.assertEqual(result,('yes','我同意本次通话。'))
-        self.assertEqual(dev.events,['output','drain','close-output','input'])
+        self.assertEqual(dev.events,['monitor','output','drain','close-output','input'])
         asr.assert_called_once()
 
     def test_first_person_short_answer_must_be_unqualified(self):
@@ -104,13 +117,40 @@ class ConsentTests(unittest.TestCase):
     def test_silence_and_a_clipped_initial_utterance_never_grant_consent(self):
         for frames in [[0]*24, [1500]*12+[0]*20]:
             result,_,asr=self.run_ask(['同意本次通话'],[frames])
-            self.assertEqual(result,('timeout',''));asr.assert_not_called()
+            self.assertEqual(result,('timeout',''))
+            if not any(frames):asr.assert_not_called()
+
+    def test_clipped_or_cut_off_post_disclosure_reply_only_allows_rejection(self):
+        for frames in ([1500]*12+[0]*20,[0]*5+[1500]*10):
+            result,_,_=self.run_ask(['不要再给我打电话'],[frames])
+            self.assertEqual(result[0],'opt_out')
 
     def test_cancellation_stops_disclosure_before_any_listening(self):
         dev=ConsentDevices([]);current=threading.Event();current.set();dev.on_write=current.clear
         result,_,asr=self.run_ask([],[],current.is_set,dev)
         self.assertEqual(result,('cancelled',''));self.assertIn('abort',dev.events)
         self.assertNotIn('input',dev.events);asr.assert_not_called()
+
+    def test_refusal_during_disclosure_survives_immediate_disconnect(self):
+        dev=ConsentDevices([]);current=threading.Event();current.set()
+        dev.during=[1500]*9
+        dev.on_write=current.clear
+        result,_,asr=self.run_ask(['以后不要再联系我'],[],current.is_set,dev)
+        self.assertEqual(result,('opt_out','以后不要再联系我'))
+        self.assertIn('abort',dev.events)
+        asr.assert_called_once()
+
+    def test_refusal_during_disclosure_skips_post_prompt_opt_in(self):
+        dev=ConsentDevices([self.speech]);dev.during=self.speech
+        result,_,asr=self.run_ask(['请不要再打电话了','我同意'],[],device=dev)
+        self.assertEqual(result[0],'opt_out')
+        self.assertNotIn('input',dev.events)
+        asr.assert_called_once()
+
+    def test_disclosure_monitor_never_grants_consent(self):
+        dev=ConsentDevices([[0]*24]);dev.during=self.speech
+        result,_,_=self.run_ask(['我同意'],[],device=dev)
+        self.assertNotEqual(result[0],'yes')
 
     def test_disclosure_alone_or_qualifications_are_never_affirmative(self):
         for text in ('','是否同意本次通话','我不同意本次通话','不，同意本次通话','我同意本次通话？',

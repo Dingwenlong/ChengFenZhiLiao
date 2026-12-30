@@ -20,7 +20,7 @@ function RecipientList({rows, fields, values, setValue, selected, toggle}) {
           <Field key={f} label={f}><input aria-label={(r.name||mask(r.phone))+' · '+f}
             value={values[r.contact_id]?.[f]||''} onChange={e=>setValue(r.contact_id,f,e.target.value)}/></Field>)}</div>}
       </div>)}
-      {!displayed.length&&<p className="muted">{rows.length?'没有匹配的客户。':'没有可拨打的客户。'}</p>}
+      {!displayed.length&&<p className="muted">{rows.length?'没有匹配的客户。':'暂无许可覆盖本次用途的客户，请前往客户资料核实。'}</p>}
     </div>
   </section>;
 }
@@ -29,6 +29,7 @@ function BatchPreparation({article, close, refresh, notify, settings, demo}) {
   const [rows,setRows]=useState(null), [selected,setSelected]=useState(new Set()), [values,setValues]=useState({});
   const [checked,setChecked]=useState(null), [busy,setBusy]=useState(false), [error,setError]=useState(''), [retry,setRetry]=useState(0);
   const [caller,setCaller]=useState(settings.caller_name||'');
+  const [confirming,setConfirming]=useState(false);
   const [scopeChecked,setScopeChecked]=useState(false);
   const notice=article.purpose==='notice';
   const gemini=!demo&&settings.dialogue_provider==='gemini_live';
@@ -44,16 +45,16 @@ function BatchPreparation({article, close, refresh, notify, settings, demo}) {
     return ()=>{live=false;};
   },[article.id,retry]);
   function toggle(id) {
-    setChecked(null);setError('');
+    setConfirming(false);setChecked(null);setError('');
     setSelected(old=>{const next=new Set(old);if(next.has(id))next.delete(id);else next.add(id);return next;});
   }
   function setValue(id,k,v) {
-    setChecked(null);setError('');
+    setConfirming(false);setChecked(null);setError('');
     setValues(old=>({...old,[id]:{...old[id],[k]:v}}));
   }
   async function check() {
     if(lock.current)return;
-    lock.current=true;setBusy(true);setError('');setChecked(null);setScopeChecked(false);
+    lock.current=true;setBusy(true);setError('');setChecked(null);setConfirming(false);setScopeChecked(false);
     try {
       const recipients=rows.filter(r=>selected.has(r.contact_id)).map(r=>({contact_id:r.contact_id,params:values[r.contact_id]||{}}));
       const result=await request('article_check',{article_id:article.id,version:article.version,recipients});
@@ -62,7 +63,8 @@ function BatchPreparation({article, close, refresh, notify, settings, demo}) {
   }
   async function start(e) {
     e.preventDefault();
-    if (!checked?.token || lock.current || (notice&&!scopeChecked) || (!demo && !caller.trim())) return;
+    if (!checked?.token || lock.current || ((!demo||notice)&&!scopeChecked) || (!demo && !caller.trim())) return;
+    if (!demo&&!confirming) {setConfirming(true);return;}
     lock.current=true;setBusy(true);setError('');
     try {
       if (demo) await request('article_demo_start',{article_token:checked.token,notice_scope_checked:scopeChecked});
@@ -83,18 +85,23 @@ function BatchPreparation({article, close, refresh, notify, settings, demo}) {
       <strong>{checked.token?'检查通过':'请补齐以下内容'} · {checked.title} · v{checked.version} · {checked.count} 人</strong>
       {(checked.issues||[]).map((issue,i)=><div key={i}><b>{issue.severity==='error'?'需补齐':'提醒'}　{issue.location}</b><p>{issue.message}</p><small>{issue.fix}</small></div>)}
     </section>}
-    {checked?.token && <form className="article-start" onSubmit={start}>
+    {checked?.token && <form className="article-start" onSubmit={start} onChange={()=>setConfirming(false)}>
       {!demo && <Field label="来电单位或服务名称"><input required value={caller} maxLength={60} onChange={e=>setCaller(e.target.value)}/></Field>}
-      {notice && <label className="article-check"><input type="checkbox" required checked={scopeChecked}
-        onChange={e=>setScopeChecked(e.target.checked)}/>已逐一核实每位客户的联系许可覆盖本次通知事项</label>}
+      {(!demo||notice) && <label className="article-check"><input type="checkbox" required checked={scopeChecked}
+        onChange={e=>setScopeChecked(e.target.checked)}/>已逐一核实每位客户的联系许可覆盖本次{notice?'通知事项':'产品推荐'}</label>}
       {!demo && <label className="article-check"><input type="checkbox" checked={record} onChange={e=>setRecord(e.target.checked)}/>在客户同意后录音</label>}
       {!demo && record && <Field label="录音补充告知（可选）"><input maxLength={400} value={note} onChange={e=>setNote(e.target.value)}/></Field>}
       <p className="source">{demo?'仅在本机演练，不拨打电话。':gemini?
         '接通后由本机清禾征询同意。客户同意后，Google Gemini 4 Live 接收原始来话音频和文章标准段落。客户专属字段由本机填入并播报。':
         '接通后先征询本通授权。必要问句与文章标准段落将由火山方舟 DeepSeek 处理，客户专属字段在本机替换。'}</p>
       {!demo&&record&&settings.auto_analyze&&<p className="source">经客户授权后，录音由北京百炼转写，转写文字由火山方舟分析。</p>}
-      <Btn type="submit" icon={Play} kind="primary" disabled={busy||(notice&&!scopeChecked)||(!demo&&!caller.trim())}>
-        {demo?'开始演练':'开始拨打'}</Btn>
+      {confirming&&<div role="alert" className="article-check-result">
+        <strong>确认拨打真实电话？</strong>
+        <p>{caller.trim()} · {article.title} v{article.version} · {checked.count} 人 · {record?'获准后录音':'不录音'}</p>
+        <Btn type="button" disabled={busy} onClick={()=>setConfirming(false)}>返回核对</Btn>
+      </div>}
+      <Btn type="submit" icon={Play} kind="primary" disabled={busy||((!demo||notice)&&!scopeChecked)||(!demo&&!caller.trim())}>
+        {demo?'开始演练':confirming?'确认开始实拨':'开始拨打'}</Btn>
     </form>}
   </>;
 }

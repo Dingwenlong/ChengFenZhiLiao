@@ -9,7 +9,7 @@ from answer_rules import _utterance
 from article_book import TOKEN, inspect_article
 from article_dialogue import (
     ArticleDialogue, AMOUNT, CONDITION, DURATION_QUESTION, HANDOFF, PLACE_QUESTION,
-    PRICE_QUESTION, RESTRICTED_PRICE, SCHEDULE_QUESTION, _LIVE_SUBJECTS, _passages,
+    PRICE_QUESTION, RESTRICTED_PRICE, SCHEDULE_QUESTION, _LIVE_SUBJECTS, _passages, _scope_name,
 )
 from store import _now
 
@@ -240,7 +240,9 @@ class _AssistantDialogue(ArticleDialogue):
 
     def _make(self, kind, text, passages=(), question='', quote='', withdraw=False):
         if kind == 'intro':
-            text = _GREETINGS[self.profile['style']] + text.removeprefix('您好，').removesuffix('您想先了解哪方面？')
+            text = _GREETINGS[self.profile['style']] + text.removeprefix('您好，')
+            if not self.notice_end:
+                text = text.removesuffix('您想先了解哪方面？')
             if self.guided:
                 text += _PROMPTS[self.objective]
             if len(text) > 2000:
@@ -284,6 +286,10 @@ class _AssistantDialogue(ArticleDialogue):
         if len(candidates) != 1 or any(matches(p) for p in self.passages):
             return self._make('handoff', HANDOFF, question=question)
         p = candidates[0]
+        # Binding several articles authorizes lookup only. Supporting facts
+        # must explicitly name the main article in their Markdown heading.
+        if not p.section or _scope_name(p.section[1]) != _scope_name(self.article['title']):
+            return self._make('handoff', HANDOFF, question=question)
         # The matching sentence can depend on eligibility in a separate line or heading.
         # Never detach that condition or copy fragments into the primary price policy.
         scoped = (other for other in self.references if other.source == p.source
