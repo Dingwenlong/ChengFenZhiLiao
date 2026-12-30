@@ -38,8 +38,8 @@ function terminateRequests(message) {
 
 function startEngine() {
   const exe = app.isPackaged ? path.join(process.resourcesPath,'call-engine.exe') : 'python';
-  const args = app.isPackaged ? [] : ['-X','utf8','-B','-u',path.join(__dirname,'..','electron_service.py')];
-  child = spawn(exe,args,{windowsHide:true, stdio:['pipe','pipe','pipe'], env:{...process.env,PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8'}});
+  const args = app.isPackaged ? [] : ['-X','utf8','-B','-u','-m','backend'];
+  child = spawn(exe,args,{cwd:app.isPackaged?process.resourcesPath:path.resolve(__dirname,'..'),windowsHide:true, stdio:['pipe','pipe','pipe'], env:{...process.env,PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8'}});
   child.stderr.pipe(process.stderr,{end:false});
   child.stdin.on('error',()=>terminateRequests(fatal || '本机数据服务已断开。请重新打开工作台。'));
   child.on('error',()=>terminateRequests('本机数据服务无法启动，请核对程序目录。'));
@@ -206,7 +206,11 @@ app.setName(applicationTitle);
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance',()=>{if(window&&!window.isDestroyed()){if(window.isMinimized())window.restore();window.show();window.focus();}});
-  app.whenReady().then(async()=>{app.setAppUserModelId('CustomerCallWorkbench.Desktop');bindIpc();startEngine();await createWindow();}).catch(()=>{dialog.showErrorBox('启动失败','无法载入桌面程序，请检查整个发行目录是否完整。');app.exit(1);});
+  app.whenReady().then(async()=>{app.setAppUserModelId('CustomerCallWorkbench.Desktop');if(app.isPackaged){
+      const {version,commit}=require('./package.json');
+      await require('./release.cjs').verifyRelease(process.resourcesPath,{version,commit});
+    }
+    bindIpc();startEngine();await createWindow();}).catch(()=>{dialog.showErrorBox('启动失败','版本不匹配或发行文件不完整，已停止启动。请使用同一版本的完整发行目录。');app.exit(1);});
   app.on('window-all-closed',()=>app.quit());
   let waitingForEngine=false;
   app.on('will-quit',event=>{

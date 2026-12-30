@@ -40,5 +40,5 @@ recordings/
 *.xlsx
 *.xls
 *.csv
-!/客户导入模板.csv
+!/docs/客户导入模板.csv
 desktop.lock

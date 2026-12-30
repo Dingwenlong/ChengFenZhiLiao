@@ -1,8 +1,9 @@
+import os
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_dynamic_libs, copy_metadata
 
 project = Path(SPECPATH).resolve().parent
-datas, binaries, hidden = [], [], ['openpyxl']
+datas, binaries, hidden = [(os.environ['CFZL_RELEASE_ID'], '.')], [], ['openpyxl']
 for package in ('sounddevice', '_sounddevice_data'):
     package_data, package_binaries, package_hidden = collect_all(package)
     datas.extend(package_data)
@@ -15,7 +16,7 @@ for package in ('pdfplumber', 'pdfminer.six', 'cryptography', 'charset-normalize
     datas.extend(copy_metadata(package))
 
 analysis = Analysis(
-    [str(project / 'electron_service.py')], pathex=[str(project)],
+    [str(project / 'backend' / '__main__.py')], pathex=[str(project)],
     datas=datas, binaries=binaries, hiddenimports=hidden, hookspath=[],
     hooksconfig={}, runtime_hooks=[], excludes=['tkinter', '_tkinter', 'pdfplumber.display', 'pypdfium2', 'pypdfium2_raw'],
     noarchive=False, optimize=0,
