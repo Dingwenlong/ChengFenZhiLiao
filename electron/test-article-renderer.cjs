@@ -50,7 +50,10 @@ test('orb presets persist across pages and preview never starts a real call', as
   const {desk,emit,window,query}=await workbench(t);
   const {click}=actions(window);
   const operations=[];
-  desk.snapshot={...desk.snapshot,logs:[],contacts:[],voices:[{id:'qinghe',name:'清禾'}],
+  desk.snapshot={...desk.snapshot,logs:[
+    {id:12,kind:'call',message:'模拟通话已接通：到店提醒'},
+    {id:11,kind:'call',message:'客户已接通',call_id:3}
+  ],contacts:[],voices:[{id:'qinghe',name:'清禾'}],
     settings:{dialogue_provider:'ark',voice_provider:'local'},runtime:{phase:'idle'}};
   desk.request=async op=>{
     operations.push(op);
@@ -63,6 +66,14 @@ test('orb presets persist across pages and preview never starts a real call', as
   query('#nav-live').click();
   await until(()=>query('.orb-trigger'),'orb selector did not load');
   const orb=()=>query('.liquid-orb');
+  assert.doesNotMatch(query('.live-home').textContent,/模拟/);
+  assert.equal(query('.journal-scroll [data-kind=trial]'),null);
+  assert.match(query('.journal-scroll [data-kind=call]').textContent,/客户已接通.*通话 #3/);
+  await click('试拨记录');
+  await until(()=>query('.journal-scroll [data-kind=trial]'),'trial events did not open');
+  assert.match(query('.journal-scroll').textContent,/已接通 · 到店提醒/);
+  assert.doesNotMatch(query('.journal-scroll').textContent,/客户已接通|模拟/);
+  await click('现场事件');
   assert.equal(orb().dataset.style,'siri');
   assert.equal(orb().dataset.renderer,'preview');
   assert.equal(orb().dataset.state,'idle');
@@ -83,6 +94,28 @@ test('orb presets persist across pages and preview never starts a real call', as
   assert.equal(orb().dataset.style,'particleRibbon');
   assert.ok(!operations.includes('unattended_start'));
   assert.equal(query('.character'), null);
+});
+
+test('orb waits for the GPU without flashing a gallery image and falls back when unavailable',async t=>{
+  const {desk,emit,query,window}=await workbench(t);
+  let respond;
+  Object.defineProperty(window.navigator,'gpu',{value:{
+    requestAdapter:()=>new Promise(resolve=>{respond=resolve;})
+  }});
+  desk.snapshot={...desk.snapshot,logs:[],contacts:[],voices:[{id:'qinghe',name:'清禾'}],
+    settings:{dialogue_provider:'ark',voice_provider:'local'},runtime:{phase:'idle'}};
+  desk.request=async op=>op==='activity'?{}:desk.snapshot;
+  emit({event:'phone_state'});
+  query('#nav-live').click();
+  await until(()=>respond&&query('.orb-panel .liquid-orb'),'orb renderer did not initialize');
+  const el=query('.orb-panel .liquid-orb');
+  assert.equal(el.dataset.renderer,'loading');
+  assert.equal(el.querySelector('img'),null);
+  const canvas=el.querySelector('canvas');
+  respond(null);
+  await until(()=>el.dataset.renderer==='preview','missing WebGPU preview');
+  assert.ok(el.querySelector('img'));
+  assert.equal(el.querySelector('canvas'),canvas);
 });
 
 test('Gemini Live saves only typed credentials, keeps previous audio settings and skips unchanged device IDs',async t=>{
@@ -172,7 +205,7 @@ test('Gemini mode explains live audio processing, leaves trials local and gates 
   window.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
   window.HTMLDialogElement.prototype.close=function(){this.open=false;};
   emit({event:'phone_state'});
-  await until(()=>query('.sim-head')?.textContent.includes('本地规则'),'live model mislabeled as simulation');
+  await until(()=>query('.sim-route')?.textContent.includes('本地规则'),'live model mislabeled as simulation');
   query('#nav-articles').click();
   await until(()=>query('.article-index-row'),'article did not load');
   query('.article-index-row').click();
@@ -351,11 +384,12 @@ test('standalone rehearsal submits the simulated customer question to the active
   };
   emit({event:'phone_state'});
   query('#nav-live').click();
-  await until(()=>query('input[aria-label="模拟客户输入"]'),'article rehearsal did not start');
-  const input=query('input[aria-label="模拟客户输入"]');
+  await until(()=>query('input[aria-label="客户发言"]'),'article rehearsal did not start');
+  assert.match(query('.desk-heading').textContent,/离线演练/);
+  const input=query('input[aria-label="客户发言"]');
   Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set.call(input,'标准价是多少？');
   input.dispatchEvent(new window.Event('input',{bubbles:true}));
-  await actions(window).click('提交客户发言');
+  await actions(window).click('发送');
   await until(()=>query('[aria-label="文章对话记录"]'),'article turn did not render');
   assert.deepEqual(JSON.parse(JSON.stringify(submitted)),[{call_id:19,text:'标准价是多少？'}]);
   assert.match(query('[aria-label="文章对话记录"]').textContent,/标准价 98 元。第 2 段/);

@@ -234,6 +234,9 @@ class GeminiSettingsTests(unittest.TestCase):
         call, = self.s.db.calls()
         self.assertEqual(call['outcome'], 'interrupted')
         self.assertIsNone(call['dialed_at'])
+        task,=self.s.tasks.list()
+        self.assertEqual((task['state'],task['done'],task['pending']),('paused',0,2))
+        self.assertEqual(self.s.op_task_check(task['id'],task['revision'])['count'],2)
 
     def test_switch_back_to_ark_and_block_current_contact_ends_verified_call(self):
         preflight = self.enable_live()

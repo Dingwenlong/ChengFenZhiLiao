@@ -39,6 +39,22 @@ html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
 }
 
 .global-nav .brand { flex: 0 0 auto; }
+.global-nav nav { gap: 2px; }
+.global-nav nav button { padding-inline: clamp(8px, .85vw, 15px); }
+.global-nav .nav-due {
+  font: 600 11px var(--sans); color: var(--warn); background: var(--warn-soft);
+  border-radius: 9px; min-width: 17px; padding: 1px 4px;
+}
+@media (max-width: 1400px) {
+  .global-nav { gap: 15px; padding-left: 22px; }
+  .global-nav nav button { padding-inline: 8px; gap: 5px; }
+  .app-utilities button span { display: none; }
+}
+@media (max-width: 1220px) {
+  .global-nav nav button svg { display: none; }
+  .global-nav .brand { font-size: 17px; gap: 6px; }
+  .global-nav nav { overflow-x: auto; min-width: 0; }
+}
 .brand-wave { display: block; color: var(--primary); }
 .brand-mark[data-running="true"] .brand-wave-bars > rect {
   transform-box: fill-box;

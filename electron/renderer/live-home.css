@@ -20,6 +20,10 @@
 .desk-heading > div { gap: 12px; }
 .desk-heading h1 { font-size: clamp(21px,1.8vw,28px); font-weight: 650; letter-spacing: .01em; }
 .desk-heading time { font-size: 13px; gap: 6px; color: var(--muted); }
+.live-home .trial-label {
+  display: inline-block; color: var(--muted); background: var(--surface-hover);
+  border-radius: 5px; padding: 2px 7px; font-size: 12px; white-space: nowrap;
+}
 .desk-actions .btn { min-height: 40px; }
 .live-metrics, .live-journal {
   background: var(--surface);
@@ -68,6 +72,35 @@
 .prepare-links svg:first-child { color: var(--accent); }
 .prepare-links svg:last-child { margin-left: auto; color: var(--muted); }
 .prepare-links svg[aria-label] { color: var(--ok); }
+.next-work {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) repeat(3,minmax(66px,14%));
+  flex: none;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  padding: 5px;
+}
+.next-work button { display: grid; justify-items: center; gap: 2px; border-radius: 10px; padding: 10px 6px; }
+.next-work button:hover { background: var(--surface-hover); }
+.next-work button b { line-height: 1.2; font-size: 20px; font-variant-numeric: tabular-nums; }
+.next-work button span { font-size: 12px; color: var(--muted); }
+.next-work button.next-task {
+  grid-template-columns: auto minmax(0,1fr) auto;
+  gap: 12px; align-items: center; justify-items: stretch; text-align: left;
+  padding-inline: 14px; color: var(--accent); background: var(--accent-soft);
+}
+.next-task span { display: grid; gap: 3px; }
+.next-work .next-task b { font-size: 14px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.next-work .next-task small { overflow-wrap: anywhere; }
+.next-work .next-task:hover { background: color-mix(in srgb,var(--accent-soft) 86%,var(--accent)); }
+.next-work progress { width: 100%; height: 3px; accent-color: var(--accent); }
+.current-turns { overflow: auto; min-height: 0; flex: 1; }
+.current-turns article { padding-block: 10px; border-bottom: 1px solid var(--line-soft); }
+.current-turns p { display: grid; grid-template-columns: 62px 1fr; gap: 6px; margin: 4px 0; overflow-wrap: anywhere; }
+.current-turns b { color: var(--accent); font-size: 13px; }
+.current-turns p:first-child:not(:last-child) b { color: var(--ok); }
+.live-left:has(.sdk-demo) .next-work { display: none; }
 .live-journal {
   min-height: 128px; flex: 1; display: flex; flex-direction: column;
   padding: 0 clamp(16px,1.7vw,26px) 10px;
@@ -256,6 +289,7 @@
   .journal-scroll li { padding-block: 8px; }
 }
 @media (max-width: 1160px) {
+  .desk-heading:has(.desk-actions .btn + .btn) time { display: none; }
   .desk-heading > div { gap: 8px; }
   .desk-actions .btn { padding-inline: 12px; font-size: 13px; }
   .desk-heading time { font-size: 12px; }

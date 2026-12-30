@@ -34,12 +34,29 @@
   height: 100%;
   object-fit: contain;
 }
-.liquid-orb[data-renderer=preview] canvas { visibility: hidden; }
+/* Match the shader's radius on the shorter axis while the first GPU frame renders. */
+.liquid-orb::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle closest-side, #bbc9ef04, #bbc9ef0a calc(var(--orb-edge) - 5%),
+    #bbc9ef22 var(--orb-edge), transparent calc(var(--orb-edge) + 1%));
+}
+.liquid-orb::before, .liquid-orb canvas { opacity: 0; transition: opacity .2s ease; }
+.liquid-orb[data-renderer=loading]::before, .liquid-orb[data-renderer=webgpu] canvas { opacity: 1; }
 .orb-scene > .liquid-orb { position: absolute; z-index: -1; inset: 0; }
-.liquid-orb img { transition: opacity .65s, filter .65s; }
+/* Crop the 4:3 gallery frame to the short side, including on graphics fallback. */
+.liquid-orb[data-renderer=preview] { container-type: size; }
+.liquid-orb img {
+  width: 100cqmin;
+  height: 100cqmin;
+  margin: auto;
+  object-fit: cover;
+  transition: filter .65s;
+}
 .liquid-orb[data-state=idle] img { filter: saturate(.72) brightness(.84); }
 .liquid-orb[data-state=thinking] img { animation: orb-pulse 3s ease-in-out infinite; }
-@keyframes orb-pulse { 50% { transform: scale(1.045); filter: brightness(1.2); } }
+@keyframes orb-pulse { 50% { filter: brightness(1.2); } }
 
 .orb-toolbar, .orb-caption, .orb-dialog-head, .live-audio-link {
   display: flex;
@@ -126,7 +143,6 @@
 .orb-dialog::backdrop { background: rgba(4,12,19,.5); }
 .orb-dialog-inner { padding: 18px 24px 20px; }
 .orb-dialog-head h2 { font-size: 20px; }
-.orb-dialog p { color: var(--muted); font-size: 13px; margin: 16px 0 0; }
 .orb-gallery {
   display: grid;
   grid-template-columns: repeat(auto-fit,minmax(118px,1fr));
@@ -149,17 +165,15 @@
 .orb-gallery button[aria-pressed=true] { box-shadow: 0 0 0 1px var(--accent); }
 .orb-gallery img { display: block; width: 100%; aspect-ratio: 4/3; }
 .orb-gallery span { display: flex; align-items: center; justify-content: center; gap: 4px; padding: 7px 3px; }
-.sim-route-strip .liquid-orb, .sim-empty .liquid-orb, .sim-phase .liquid-orb {
+.sim-phase .liquid-orb {
   height: 48px;
   width: 48px;
   border-radius: 50%;
 }
-.sim-empty .liquid-orb { width: 90px; height: 90px; }
-.sim-call .liquid-orb img { object-fit: cover; }
 @media (max-height: 760px) {
   .orb-caption { padding-top: 12px; }
   .live-audio-link { padding: 12px 16px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .liquid-orb img { animation: none !important; }
+  .liquid-orb::before, .liquid-orb canvas, .liquid-orb img { transition: none; animation: none !important; }
 }

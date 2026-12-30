@@ -112,3 +112,22 @@
 }
 
 .case-label { display: block; max-width: 16em; overflow-wrap: anywhere; }
+.contact-tags { display:block; color:var(--accent); font-size:12px; font-weight:400; }
+.contact-tags:empty { display:none; }
+.crm-profile { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:24px; }
+.crm-profile h3 { margin:2px 0 6px; font-size:14px; }
+.crm-profile p, .contact-schedule p { color:var(--ink-soft); overflow-wrap:anywhere; margin:4px 0; }
+.crm-profile .chips { margin:6px 0; }
+.contact-detail summary { color:var(--accent); cursor:pointer; }
+.contact-schedule { max-height:150px; overflow:auto; margin-top:6px; }
+.contact-detail-actions .btn { padding:6px 11px; min-height:34px; }
+.contact-filters .field:has(input[type=date]) { flex:1 1 136px; }
+.contact-filters .field:has(select) { flex:1 1 96px; }
+.contact-filters .filter-actions .btn { padding-inline:10px; min-height:36px; }
+@media (max-width:1100px) {
+  .contact-filters { padding:10px 12px; gap:8px; }
+  .contact-table th, .contact-table td { padding-inline:10px; }
+}
+@media (max-width:720px) {
+  .crm-profile { grid-template-columns:1fr; gap:12px; }
+}

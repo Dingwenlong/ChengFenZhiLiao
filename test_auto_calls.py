@@ -80,7 +80,9 @@ class UnattendedCalls(unittest.TestCase):
     def shutdown(self):
         if self.s.batch:self.s.call('unattended_stop',{})
         self.wait(lambda:self.s.batch is None)
-        self.s.op_shutdown(True)
+        # Use the service lock just like the desktop client. A late recognition
+        # callback can still be closing its SQLite connection after revocation.
+        self.s.call('shutdown',{'force':True})
 
     def dial(self,phone,number):
         self.assertEqual(phone,('fake-adb','sim-phone'))

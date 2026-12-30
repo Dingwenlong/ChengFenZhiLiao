@@ -68,7 +68,7 @@ function BatchPreparation({article, close, refresh, notify, settings, demo}) {
       if (demo) await request('article_demo_start',{article_token:checked.token,notice_scope_checked:scopeChecked});
       else await request('unattended_start',{article_token:checked.token,caller_name:caller.trim(),
         notice_scope_checked:scopeChecked,record_calls:record,consent_note:record?note.trim():''});
-      close();await refresh();notify(demo?'模拟联系已准备，确认接通后可开始对话。':'文章批次已启动。');
+      close();await refresh();notify(demo?'请确认接通并登记授权。':'文章批次已启动。');
     } catch(ex){setError(readError(ex));setChecked(null);} finally{lock.current=false;setBusy(false);}
   }
   return <>
@@ -89,12 +89,12 @@ function BatchPreparation({article, close, refresh, notify, settings, demo}) {
         onChange={e=>setScopeChecked(e.target.checked)}/>已逐一核实每位客户的联系许可覆盖本次通知事项</label>}
       {!demo && <label className="article-check"><input type="checkbox" checked={record} onChange={e=>setRecord(e.target.checked)}/>在客户同意后录音</label>}
       {!demo && record && <Field label="录音补充告知（可选）"><input maxLength={400} value={note} onChange={e=>setNote(e.target.value)}/></Field>}
-      <p className="source">{demo?'使用本机模拟资料逐通文字演示。':gemini?
+      <p className="source">{demo?'仅在本机演练，不拨打电话。':gemini?
         '接通后由本机清禾征询同意。客户同意后，Google Gemini 4 Live 接收原始来话音频和文章标准段落。客户专属字段由本机填入并播报。':
         '接通后先征询本通授权。必要问句与文章标准段落将由火山方舟 DeepSeek 处理，客户专属字段在本机替换。'}</p>
       {!demo&&record&&settings.auto_analyze&&<p className="source">经客户授权后，录音由北京百炼转写，转写文字由火山方舟分析。</p>}
       <Btn type="submit" icon={Play} kind="primary" disabled={busy||(notice&&!scopeChecked)||(!demo&&!caller.trim())}>
-        {demo?'开始模拟':'开始拨打'}</Btn>
+        {demo?'开始演练':'开始拨打'}</Btn>
     </form>}
   </>;
 }

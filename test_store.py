@@ -77,6 +77,8 @@ class CallStoreTests(unittest.TestCase):
         self.assertNotEqual(migrated.path, reopened.path)
         self.assertEqual(reopened.path.read_bytes(), original)
         self.assertTrue(migrated.get_call(cid)['historical'])
+        self.assertEqual(migrated.contacts()[0]['permission'], 'pending')
+        self.assertEqual(migrated.contacts()[0]['evidence'], '待复核')
         self.assertIsNone(migrated.get_call(cid)['gemini_consent_at'])
         with self.assertRaises(ValueError):
             migrated.set_recording_consent(cid, gemini_authorized=True, article_authorized=True)

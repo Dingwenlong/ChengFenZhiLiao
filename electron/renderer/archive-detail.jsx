@@ -1,5 +1,5 @@
 import React from 'react';
-import {Trash2, Volume2} from 'lucide-react';
+import {CalendarPlus, Trash2, Volume2} from 'lucide-react';
 import {Badge, Btn, localTime, mask, names, outcome, request} from './shared';
 import {Citations} from './articles';
 
@@ -14,12 +14,14 @@ function ArticleTurns({turns, active}) {
   </div>);
 }
 
-export default function ArchiveDetail({detail, s, act, dialog}) {
+export default function ArchiveDetail({detail, s, act, dialog, openFollowup}) {
   const {call:c, article, notice:receipt, notice_turns, sdk_turns, audit} = detail;
   const busy = s.processing?.includes(c.id);
   const active = c.outcome === 'active';
   const gemini = c.inference_provider === 'gemini_live';
   const editable = Boolean(article) && !c.historical;
+  const contact = s.contacts?.find(person=>person.id===c.contact_id);
+  const postPaused = c.automated_post === -1;
   const facts = Object.keys(c.analysis || {}).length > 0;
   const canClear = detail.pending_media_delete || c.recording || c.transcript || facts || article?.body || article?.turns?.length;
 
@@ -44,7 +46,7 @@ export default function ArchiveDetail({detail, s, act, dialog}) {
       confirm:'已核实成交', submit:() => request('confirm_sale', {call_id:c.id})});
   }
   function clear() {
-    dialog({title:'清除此通私密内容', hint:'本通录音、转写、分析和自动答复记录将被删除。拨号结果和停止联系状态保留。',
+    dialog({title:'清除此通私密内容', hint:'本通录音、转写、分析、自动答复记录以及关联的跟进待办和备注将被删除。拨号结果和停止联系状态保留。',
       danger:true, confirm:'清除', submit:() => request('delete_media', {call_id:c.id})});
   }
 
@@ -56,12 +58,17 @@ export default function ArchiveDetail({detail, s, act, dialog}) {
         {c.converted === 1 && <Badge value="done" text="已成交"/>}</div>
     </div>
     <div className="flow-actions">
+      {editable && !active && c.dialed_at && article.body && openFollowup &&
+        <Btn kind="primary" icon={CalendarPlus} disabled={postPaused||contact?.permission!=='allowed'}
+          title={postPaused?'授权待复核':contact?.permission!=='allowed'?'客户已停联或许可待确认':'查看原话与跟进建议'}
+          onClick={()=>openFollowup({contact_id:c.contact_id,call_id:c.id})}>安排跟进</Btn>}
       {editable && c.purpose === 'product' && c.connected_at && c.ended_at && !c.converted && <Btn onClick={confirmSale}>核实成交</Btn>}
       <Btn icon={Volume2} disabled={!c.recording} onClick={() => act(() => window.desk.playRecording(c.id))}>播放录音</Btn>
-      {editable&&<><Btn disabled={!c.recording || busy || active} onClick={() => process('asr')}>{busy ? '正在处理…' : '转写录音'}</Btn>
-      <Btn disabled={!c.transcript || busy || active} onClick={() => process('facts')}>提取要点</Btn>
+      {editable&&<><Btn disabled={!c.recording || busy || active || postPaused} onClick={() => process('asr')}>{busy ? '正在处理…' : '转写录音'}</Btn>
+      <Btn disabled={!c.transcript || busy || active || postPaused} onClick={() => process('facts')}>提取要点</Btn>
       <Btn icon={Trash2} kind="quiet" disabled={busy || active || !canClear} onClick={clear}>清除内容</Btn></>}
     </div>
+    {postPaused&&!active&&<p className="source">末轮来话授权待复核，本通已暂停事后云处理和跟进安排。</p>}
     {gemini?<p className="muted">Google Gemini 4 Live · 原生语音 · 本机直连　·　{c.gemini_consent_at?'已登记语音授权':'无有效语音授权'}</p>:
       c.voice_id && <p className="muted">播报音色　{s.voices?.find(v => v.id === c.voice_id)?.name || c.voice_id} · {c.voice_provider === 'fish' ? 'Fish Audio' : '本机音色'}　·　{c.audio_transport === 'rtc' ? '火山 RTC' : '本机直连'}{c.inference_provider === 'ark' && '　·　方舟 DeepSeek-V4.1-Flash'}</p>}
     {article && <section className="data-section article-history">

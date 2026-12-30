@@ -1,9 +1,10 @@
 import React, {Fragment, useEffect, useRef, useState} from 'react';
-import {CalendarDays, ChevronDown, ChevronLeft, ChevronRight, FileDown, History, Search, ShieldOff, UserRound, UserRoundPlus} from 'lucide-react';
-import {Badge, Btn, Empty, Field, mask, readError, request, states} from './shared';
+import {CalendarDays, CalendarPlus, ChevronDown, ChevronLeft, ChevronRight, FileDown, History, Pencil, Search, ShieldCheck, ShieldOff, UserRound, UserRoundPlus} from 'lucide-react';
+import {Badge, Btn, Empty, Field, localTime, mask, permissions, readError, request, states} from './shared';
 import './contacts.css';
 
-export const emptyContactSearch = {keyword:'', day:'', status:''};
+export const emptyContactSearch = {keyword:'', day:'', status:'', permission:'', intent:''};
+const intents = {unknown:'未评估', low:'低意向', medium:'中意向', high:'高意向', customer:'已购客户'};
 const pageSize = 25;
 
 function localDay() {
@@ -12,15 +13,27 @@ function localDay() {
   return [now.getFullYear(), pad(now.getMonth() + 1), pad(now.getDate())].join('-');
 }
 
-function ContactFilters({draft, setDraft, search}) {
+function ContactFilters({draft, setDraft, search, crm}) {
   function change(key, value) { setDraft({...draft, [key]: value}); }
   return (
     <form className="contact-filters" aria-label="筛选客户"
       onSubmit={event => {event.preventDefault(); search(draft);}}>
-      <Field label="姓名或手机号">
-        <input type="search" placeholder="输入姓名或手机号" value={draft.keyword}
+      <Field label={crm?'姓名、手机或标签':'姓名或手机号'}>
+        <input type="search" placeholder={crm?'姓名、手机或标签':'输入姓名或手机号'} value={draft.keyword}
           onChange={e => change('keyword', e.target.value)}/>
       </Field>
+      {crm && <><Field label="客户意向">
+        <select value={draft.intent} onChange={e=>change('intent',e.target.value)}>
+          <option value="">全部意向</option>
+          {Object.entries(intents).map(([key,label])=><option key={key} value={key}>{label}</option>)}
+        </select>
+      </Field>
+      <Field label="许可状态">
+        <select value={draft.permission} onChange={e=>change('permission',e.target.value)}>
+          <option value="">全部状态</option>
+          <option value="allowed">允许联系</option><option value="pending">待确认</option><option value="blocked">已停联</option>
+        </select>
+      </Field></>}
       <Field label="排期">
         <input type="date" value={draft.day} onChange={e => change('day', e.target.value)}/>
       </Field>
@@ -39,24 +52,98 @@ function ContactFilters({draft, setDraft, search}) {
   );
 }
 
-function ContactDetails({row, dialog, showHistory}) {
+function ContactDetails({row, s, dialog, showHistory, openFollowup}) {
+  const [profile, setProfile] = useState(null);
+  const [error, setError] = useState('');
+  useEffect(()=>{
+    if(!s.crm)return;
+    let current=true;
+    request('crm_context', {contact_id:row.id}).then(value=>{
+      if(current){setProfile(value);setError('');}
+    }).catch(reason=>{if(current){setProfile(null);setError(readError(reason));}});
+    return ()=>{current=false;};
+  },[row.id,s]);
+  const edit = () => dialog({
+    title:'编辑客户档案',hint:(row.name||'本客户')+'　'+mask(row.phone)+'。仅记录必要的业务信息。请把通话原话留在通话档案中。',
+    fields:[
+      {key:'intent',label:'客户意向',type:'select',options:Object.entries(intents),initial:profile.intent},
+      {key:'tags',label:'标签',initial:profile.tags.join('，'),note:'用逗号分隔，最多 10 个，每个不超过 20 字。'},
+      {key:'note',label:'备注',type:'area',initial:profile.note,note:'最多 1000 字，保存在本机。'},
+    ],
+    submit:v=>request('crm_save_profile',{contact_id:row.id,intent:v.intent,note:v.note,
+      tags:v.tags.split(/[,，、\n]/).map(t=>t.trim()).filter(Boolean)}),
+  });
+  const permission = () => dialog({
+    title:'核对联系许可',hint:'按实际授权登记。改为待确认会移除未拨排期并取消未结跟进。',
+    fields:[
+      {key:'permission',type:'select',label:'许可状态',initial:row.permission,options:[['allowed','已获许可'],['pending','待确认']]},
+      {key:'evidence',label:'许可依据',type:'area',required:true,note:'记录客户同意的时间、渠道与联系范围。',when:v=>v.permission==='allowed'},
+      {key:'verified',type:'checkbox',label:'我已核实客户同意本次联系范围',required:true,when:v=>v.permission==='allowed'},
+    ],
+    submit:v=>{
+      if(v.permission==='allowed'&&(!v.verified||!v.evidence.trim()))throw Error('请核实并填写许可依据。');
+      return request('permission',{contact_id:row.id,permission:v.permission,evidence:v.permission==='allowed'?v.evidence.trim():'待人工确认'});
+    },
+  });
   const block = () => dialog({
-    title:'停止后续联系', hint:'将从待拨名单中移除这位客户，后续批次不再拨打。', danger:true, confirm:'停止联系',
+    title:'停止后续联系', hint:'将从待拨名单中移除这位客户，取消未结跟进和预约回拨。后续批次不再拨打。', danger:true, confirm:'停止联系',
     submit:() => request('permission', {contact_id:row.id, permission:'blocked', evidence:'操作员登记停止联系'}),
   });
   return (
     <div className="contact-detail" id={'customer-detail-' + (row.queue_id||'c'+row.id)}>
       {row.permission === 'blocked' && <div className="contact-permission-note"><strong>状态说明</strong><span>已停止联系（后续批次不再拨打）</span></div>}
-      {row.article_id && <p>文章批次 · {row.article_title}</p>}
+      {error&&<p role="alert" className="error-inline">{error}</p>}
+      {profile&&<div className="crm-profile">
+        <div><h3>客户档案</h3>
+          <p>{intents[profile.intent]}　·　{row.open||0} 项未结跟进</p>
+          {profile.tags.length>0&&<div className="chips">{profile.tags.map(tag=><span key={tag}>{tag}</span>)}</div>}
+          <p className="preserve">{profile.note||'暂无客户备注'}</p>
+        </div>
+        <div><h3>联系许可</h3>
+          <p>{row.permission==='allowed'&&row.evidence==='导入默认许可'?'导入时默认允许':permissions[row.permission]}　·　{localTime(profile.contact.permission_updated_at)}</p>
+          <p className="preserve">{row.evidence||'尚未登记依据'}</p>
+          {profile.history.length>0&&<details><summary>最近许可变更</summary>
+            {profile.history.map((h,i)=><p key={i}>{localTime(h.changed_at)} · {permissions[h.permission]}　{h.evidence}</p>)}
+          </details>}
+        </div>
+      </div>}
+      {row.tasks?.length>0&&<details className="contact-schedule"><summary>相关排期 · {row.tasks.length}</summary>
+        {row.tasks.map(task=><p key={task.queue_id}>{task.scheduled_day}　{task.article_title} · v{task.article_version}　{states[task.queue_status]}</p>)}
+      </details>}
       <div className="contact-detail-actions">
+        {s.crm&&<Btn icon={Pencil} disabled={!profile} onClick={edit}>编辑档案</Btn>}
         <Btn icon={History} onClick={()=>showHistory(row)}>查看通话记录</Btn>
+        {openFollowup&&<Btn kind="primary" icon={CalendarPlus} disabled={row.permission!=='allowed'}
+          onClick={()=>openFollowup({contact_id:row.id})}>安排跟进</Btn>}
+        {s.crm&&row.permission!=='blocked'&&<Btn icon={ShieldCheck} disabled={s.active?.contact_id===row.id}
+          title={s.active?.contact_id===row.id?'请先结束本通电话，客户要求停联时可直接停止联系':undefined}
+          onClick={permission}>核对许可</Btn>}
         <Btn icon={ShieldOff} disabled={row.permission === 'blocked'} onClick={block}>停止联系</Btn>
       </div>
     </div>
   );
 }
 
-export default function Contacts({s, dialog, importContacts, saveContactTemplate, showHistory, go, query, applyQuery}) {
+function directory(rows, profiles, query, s) {
+  const byId = new Map(profiles.map(p=>[p.contact_id,p]));
+  const customers = new Map();
+  const term = query.keyword.trim().toLowerCase();
+  for(const row of rows){
+    const profile=byId.get(row.id);
+    if(query.intent && profile?.intent!==query.intent)continue;
+    if(term && ![row.name,row.phone,...(profile?.tags||[])].some(v=>v?.toLowerCase().includes(term)))continue;
+    const entry=customers.get(row.id)||{...row,...profile,tasks:[]};
+    if(row.article_id){
+      entry.tasks.push(row);
+      if(row.queue_id===s.active?.queue_id || (entry.queue_id!==s.active?.queue_id &&
+        row.scheduled_day===s.date && row.queue_status==='queued'))Object.assign(entry,row);
+    }
+    customers.set(row.id,entry);
+  }
+  return [...customers.values()];
+}
+
+export default function Contacts({s, dialog, importContacts, saveContactTemplate, showHistory, openFollowup, openTask, go, query, applyQuery}) {
   const [draft, setDraft] = useState(query);
   const [result, setResult] = useState(null);
   const [expanded, setExpanded] = useState(null);
@@ -64,8 +151,10 @@ export default function Contacts({s, dialog, importContacts, saveContactTemplate
   const scrollBox = useRef(null);
   useEffect(() => {
     let current = true;
-    request('search_contacts', query).then(rows => {
-      if (current) setResult({query, rows});
+    const {keyword,day,status,permission}=query;
+    Promise.all([request('search_contacts',{keyword:s.crm?'':keyword,day,status,permission}),
+      s.crm?request('crm_profiles'):[]]).then(([rows,profiles]) => {
+      if (current) setResult({query, rows:s.crm?directory(rows,profiles,query,s):rows});
     }).catch(reason => {
       if (current) setResult({query, rows:[], error:readError(reason)});
     });
@@ -89,9 +178,9 @@ export default function Contacts({s, dialog, importContacts, saveContactTemplate
   };
   return (
     <div className="contact-directory">
-      <ContactFilters draft={draft} setDraft={setDraft} search={search}/>
+      <ContactFilters draft={draft} setDraft={setDraft} search={search} crm={s.crm}/>
       <div className="contact-list-tools">
-        <span role="status">{ready && !result.error ? '共 ' + rows.length + ' 条记录' : ''}</span>
+        <span role="status">{ready && !result.error ? '共 ' + rows.length + ' 位客户' : ''}</span>
         <div>
           <Btn icon={FileDown} onClick={saveContactTemplate}>导入模板</Btn>
           <Btn icon={UserRoundPlus} onClick={importContacts}>导入客户</Btn>
@@ -101,25 +190,30 @@ export default function Contacts({s, dialog, importContacts, saveContactTemplate
         <table className="contact-table" aria-label="客户资料" aria-busy={!ready}>
           <thead><tr>{['客户姓名','手机号','用途／事项','排期','名单状态','操作'].map(title => <th key={title} scope="col">{title}</th>)}</tr></thead>
           <tbody>{visible.map(row => {
-            const rowKey = row.queue_id ? 'q'+row.queue_id : 'c'+row.id;
+            const rowKey = s.crm||!row.queue_id ? 'c'+row.id : 'q'+row.queue_id;
             const open = expanded === rowKey;
             const current = s.active?.contact_id === row.id && s.active.queue_id === row.queue_id;
             const callable = row.scheduled_day === s.date && row.queue_status === 'queued' && row.permission === 'allowed';
             return (
               <Fragment key={rowKey}>
                 <tr className={open ? 'contact-row expanded' : 'contact-row'}>
-                  <th scope="row">{row.name || '未填写姓名'}</th>
+                  <th scope="row">{row.name || '未填写姓名'}
+                    {s.crm&&<small className="contact-tags">{[row.intent!=='unknown'&&intents[row.intent],...(row.tags||[]).slice(0,2),row.open>0&&row.open+' 项跟进'].filter(Boolean).join(' · ')}</small>}
+                  </th>
                   <td className="contact-digits">{mask(row.phone)}</td>
-                  <td>{row.article_id?<><strong>{row.purpose==='notice'?'消息通知':'产品介绍'}</strong><small className="case-label">{row.article_title}</small></>:'—'}</td>
+                  <td>{row.article_id?<><strong>{row.purpose==='notice'?'消息通知':'产品介绍'}</strong><small className="case-label">{row.article_title}{row.tasks?.length>1?' 等 '+row.tasks.length+' 项':''}</small></>:'—'}</td>
                   <td className="contact-digits">{row.scheduled_day || '未安排'}</td>
-                  <td>{row.queue_status ? <Badge value={row.queue_status} text={row.queue_status === 'queued' && row.scheduled_day < s.date ? '当日未拨' : states[row.queue_status]}/> : row.permission === 'blocked' ? <Badge value="blocked" text="已停止联系"/> : '—'}</td>
+                  <td>{row.permission!=='allowed'?<Badge value={row.permission} text={row.permission==='blocked'?'已停止联系':'许可待确认'}/>:
+                    row.queue_status ? <Badge value={row.queue_status} text={row.queue_status === 'queued' && row.scheduled_day < s.date ? '当日未拨' : states[row.queue_status]}/> : '—'}</td>
                   <td><div className="contact-row-actions">
                     <button className="text-btn" aria-expanded={open} aria-controls={open ? 'customer-detail-' + (row.queue_id||'c'+row.id) : undefined}
                       onClick={() => setExpanded(open ? null : rowKey)}>{open ? '收起' : '详情'}{open ? <ChevronDown/> : <ChevronRight/>}</button>
-                    {current ? <Btn kind="quiet" onClick={() => go('live')}>回到现场</Btn> : callable && row.article_id ? <Btn kind="quiet" onClick={()=>go('live')}>批次拨打</Btn> : null}
+                    {current ? <Btn kind="quiet" onClick={() => go('live')}>回到现场</Btn> :
+                      row.task_id&&openTask?<Btn kind="quiet" onClick={()=>openTask(row.task_id)}>查看任务</Btn>:
+                      callable&&row.article_id?<Btn kind="quiet" onClick={()=>go('live')}>批次拨打</Btn>:null}
                   </div></td>
                 </tr>
-                {open && <tr><td colSpan={6} className="contact-detail-cell"><ContactDetails row={row} dialog={dialog} showHistory={showHistory}/></td></tr>}
+                {open && <tr><td colSpan={6} className="contact-detail-cell"><ContactDetails row={row} s={s} dialog={dialog} showHistory={showHistory} openFollowup={openFollowup}/></td></tr>}
               </Fragment>
             );
           })}</tbody>

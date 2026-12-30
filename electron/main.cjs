@@ -9,6 +9,11 @@ const { allowMicrophone, isEntry, recordingFile, stopEngine } = require('./desk-
 
 const applicationTitle = '成分知了';
 const articleOperations = ['article_get','article_publish','article_disable','article_try','article_candidates','article_check','article_suggest','article_demo_start','article_demo_next'];
+const workOperations = new Set([
+  'task_get','task_save','task_check','task_preview','task_start','task_demo_start','task_pause','task_cancel',
+  'assistant_save','assistant_preview','crm_profiles','crm_save_profile','crm_context',
+  'crm_followups','crm_create','crm_close','crm_reviews','crm_review_product',
+]);
 const entry = path.join(__dirname, 'ui-dist', 'index.html');
 const exposed = new Set(['select_voice','voice_sample','confirm_sale','review_notice','snapshot','activity','search_contacts','permission','hangup_call','unattended_start','unattended_stop','mark_dialed','mark_connected','consent','revoke','record_start','record_stop','bot_start','bot_stop','article_demo_turn','handoff','finish','call_detail','delete_media','devices','settings','process','sim_incoming','sim_answer','sim_utter','sim_utter_audio','sim_playback','sim_hangup','sim_state','sim_reset']);
 // A captured utterance is base64 PCM, so the simulated call carries a larger payload than ordinary requests.
@@ -110,8 +115,8 @@ function bindIpc(){
   });
   handler('window:close', () => { window.close(); });
   handler('desk:request',(op,args={})=>{
-    const limit = AUDIO_OPS.has(op) ? MAX_AUDIO_PAYLOAD : MAX_PAYLOAD;
-    if (!(exposed.has(op) || articleOperations.includes(op)) || !args || typeof args!=='object' || Array.isArray(args) || Buffer.byteLength(JSON.stringify(args))>limit) throw new Error('请求类型或参数无效。');
+    const limit = AUDIO_OPS.has(op) || op==='task_save' ? MAX_AUDIO_PAYLOAD : MAX_PAYLOAD;
+    if (!(exposed.has(op) || articleOperations.includes(op) || workOperations.has(op)) || !args || typeof args!=='object' || Array.isArray(args) || Buffer.byteLength(JSON.stringify(args))>limit) throw new Error('请求类型或参数无效。');
     return call(op,args);
   });
   handler('desk:import-article',async ()=>{
@@ -125,15 +130,16 @@ function bindIpc(){
       throw Error('请选择 20 MB 以内的 Word、文本、Markdown 或 PDF 文章。');
     return call('article_file',{path:file});
   });
-  handler('desk:import',async (kind)=>{
-    if (kind !== 'contacts') throw new Error('文件类型无效。');
-    const result=await dialog.showOpenDialog(window,{title:'客户导入 · 选择数据文件',properties:['openFile'],filters:[{name:'CSV 或 Excel 文件',extensions:['csv','xlsx']}]});
+  handler('desk:import',async (kind,article_id)=>{
+    const task=kind==='task';
+    if (task?(!Number.isSafeInteger(article_id)||article_id<=0):kind!=='contacts') throw new Error('文件类型或任务文章无效。');
+    const result=await dialog.showOpenDialog(window,{title:task?'导入任务名单和文章字段':'客户导入 · 选择数据文件',properties:['openFile'],filters:[{name:'CSV 或 Excel 文件',extensions:['csv','xlsx']}]});
     if (result.canceled || result.filePaths.length!==1) return null;
     const file=result.filePaths[0];
     if (file.startsWith('\\\\')||file.startsWith('//')) throw Error('请选择本机文件。');
     const info=await fs.stat(file);
     if (!info.isFile() || !/\.(csv|xlsx)$/i.test(file) || info.size>30*1024*1024) throw new Error('请选择 30 MB 以内的 CSV 或 XLSX 文件。');
-    return call('import_file',{kind,path:file});
+    return task?call('task_import',{article_id,path:file}):call('import_file',{kind,path:file});
   });
   handler('desk:save-template',async (kind)=>{
     if (kind !== 'contacts') throw new Error('模板类型无效。');

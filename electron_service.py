@@ -13,13 +13,16 @@ from datetime import date
 from pathlib import Path
 
 import android_phone
+import assistant_profiles
+import crm
 import gemini_live
 import portable_config
 import auto_calls
 import sim_call
 from article_book import ArticleBook, extract_file, suggest_purpose
 from article_dialogue import ArticleDialogue, create_lookup
-from article_runs import ArticleRuns, current_task
+from article_runs import ArticleRuns, current_task, digest
+from outreach import TaskCenter
 from phone_watch import TelecomWatch
 import volc_rtc
 from ai_service import analyze, transcribe
@@ -111,6 +114,11 @@ class Service:
         self.record_dir = self.folder / 'recordings'
         self.record_dir.mkdir(exist_ok=True)
         self.recovered = self.db.recover_interrupted()
+        self.crm = crm.Crm(self.db)
+        self.assistants = assistant_profiles.AssistantProfiles(self.db,self.articles)
+        self.tasks = TaskCenter(self.db,self.articles,self.assistants)
+        self.modules = {name: module for names,module in
+                        ((crm.OPS,self.crm),(assistant_profiles.OPS,self.assistants)) for name in names}
         self.notify = notify
         self.config = dict(dialogue_provider='ark',gemini_key='' if self.demo_model else os.getenv('GEMINI_API_KEY','').strip(),
                            caller_name='',key=os.getenv('DASHSCOPE_API_KEY', ''), workspace_id=os.getenv('DASHSCOPE_WORKSPACE_ID', ''),
@@ -171,10 +179,14 @@ class Service:
     def call(self, op, args):
         if not isinstance(op, str) or not op.isidentifier() or not isinstance(args, dict):
             raise ValueError('请求格式错误。')
-        handler = getattr(self, 'op_' + op, None)
+        handler = getattr(self.modules.get(op,self), 'op_' + op, None)
         if handler is None:
             raise ValueError('不支持的操作。')
         cancel_batch=self.batch if op=='unattended_stop' else None
+        if op=='task_pause' and args.keys()=={'task_id','revision'}:
+            batch=self.batch
+            if batch and (batch.task_id,batch.task_revision)==(positive(args['task_id']),positive(args['revision'])):
+                cancel_batch=batch
         if cancel_batch:cancel_batch.cancel.set()
         if op in ('article_demo_turn','voice_sample','article_try','article_file'):return handler(**args)
         if op in ('sim_utter','sim_utter_audio'):
@@ -190,7 +202,9 @@ class Service:
         with self.lock:
             if self.closed:
                 raise ValueError('工作台已关闭。')
-            if cancel_batch:return self._stop_batch(cancel_batch)
+            if cancel_batch:
+                if self.batch is not cancel_batch and self.active!=cancel_batch.call_id:return True
+                return self._stop_batch(cancel_batch)
             if op in ('mark_dialed','mark_connected','consent','record_start','record_stop','bot_start','bot_stop','handoff','revoke','finish') and 'call_id' in args:
                 args=dict(args)
                 if positive(args.pop('call_id'))!=self.active:raise ValueError('当前通话已切换，请重新核对。')
@@ -314,15 +328,25 @@ class Service:
             elif active['phone_needs_review']:phase,label='handoff','请在手机上核对通话'
             elif active['phone_hangup_pending']:phase,label='processing','等待手机确认挂机'
             elif active['phone_transition']:phase,label='processing','等待手机回报线路状态'
-        return {'date':day,'stats':stats,'logs':logs,
+        recent=[]
+        if active and active['article_authorized']:
+            with self.db._db() as db:
+                recent=[dict(r) for r in db.execute("""SELECT t.id,t.event,t.question,t.text,t.quote
+                    FROM article_turns t WHERE t.call_id=? AND t.event<>'preview'
+                    AND (t.event<>'started' OR NOT EXISTS(
+                      SELECT 1 FROM article_turns z WHERE z.call_id=t.call_id AND z.turn_id=t.turn_id
+                      AND z.event IN ('played','interrupted')))
+                    ORDER BY t.id DESC LIMIT 12""",(active['id'],))]
+        return {'date':day,'stats':stats,'logs':logs,'recent_turns':recent,
                 'runtime':{'phase':phase,'label':label,'call_id':self.active}}
 
     def op_snapshot(self):
         activity=self.op_activity()
         with self.db._db() as db:
             calls = archive_rows(db,self.db.historical_call_limit)
-        return {**activity,
+        return {**activity,'tasks':self.tasks.list(),'assistants':self.assistants.list(),'crm':self.crm.summary(),
                 'unattended':{'enabled':bool(self.batch and not self.batch.cancel.is_set()),
+                              'task_id':self.batch.task_id if self.batch else None,
                               'status':self.batch.status if self.batch else self.batch_status},
                 'article_demo_enabled':bool(self.demo_model),
                 'articles':self.articles.list(),'article_demo_remaining':len(self.article_demo_tasks),
@@ -346,20 +370,31 @@ class Service:
         return result
 
     def op_permission(self, contact_id, permission, evidence=''):
+        if self.active and permission=='pending' and self._current()['contact_id']==contact_id:
+            raise ValueError('当前正在联系该客户，请先结束本通或直接登记停止联系。')
+        if permission!='blocked':
+            with self.db._db() as db:
+                if db.execute("SELECT 1 FROM contacts WHERE id=? AND permission='blocked'",(positive(contact_id),)).fetchone():
+                    raise ValueError('已停联客户不能直接恢复营销联系。')
         self.db.set_permission(positive(contact_id),permission,evidence)
         self.db.log('permission',{'allowed':'已登记电话营销许可。','pending':'营销许可已设为待确认。','blocked':'已登记停止营销联系。'}[permission],contact_id=contact_id)
         if self.active and permission!='allowed' and self._current()['contact_id']==contact_id:
-            self.op_bot_stop()
-            self.op_record_stop()
             if permission=='blocked':
                 self.disposition='declined'
                 if self.batch:
                     self.batch.end_reason='客户要求停止后续联系。'
-                    self.voice_phase='handoff'
+            self._quiesce_phone(self.active,True)
+            if self.batch and self.handset and not self.handset.live:
+                self._stop_batch(self.batch)
         return True
 
     def op_search_contacts(self, keyword='', day='', permission='', status=''):
-        return self.db.search_contacts(keyword, day, permission, status)
+        rows=self.db.search_contacts(keyword, day, permission, status)
+        with self.db._db() as db:
+            owners=dict(db.execute("SELECT queue_id,task_id FROM task_members WHERE queue_id IS NOT NULL"))
+        for row in rows:
+            row['task_id']=owners.get(row['queue_id'])
+        return rows
 
     def op_article_file(self,path):
         return extract_file(local_import_path(path))
@@ -448,7 +483,7 @@ class Service:
         transport='local' if provider=='gemini_live' else self.config['audio_transport']
         if mode!='manual' and transport=='rtc':
             self._rtc_media()  # validate credentials and budget before transmitting a dial request
-        voice=voices.BY_ID[self.voice_id]
+        voice=voices.BY_ID[self.batch.voice_id if self.batch else self.voice_id]
         handset=None
         if phone:
             with self.db._db() as db:
@@ -469,7 +504,7 @@ class Service:
         self.serial = self.disposition = self.voice_phase = None
         call = self._current()
         if cancellation is not None and cancellation.is_set():
-            self.db.finish_call(self.active,'interrupted')
+            self.tasks.abort_before_dispatch(self.active)
             self.active=None
             raise ValueError('批次已停止，未发送拨号请求。')
         try:
@@ -584,16 +619,70 @@ class Service:
         return self._hangup(call_id)
 
     def op_unattended_start(self,article_token,caller_name='',notice_scope_checked=False,record_calls=False,consent_note=''):
+        return self._start_batch(self.article_runs,article_token,caller_name,notice_scope_checked,record_calls,consent_note)
+
+    def op_task_get(self,task_id):
+        return self.tasks.get(task_id)
+
+    def op_task_save(self,**values):
+        values.setdefault('dialogue_provider',self.config['dialogue_provider'])
+        return self.tasks.save(**values)
+
+    def op_task_import(self,article_id,path):
+        if self.batch or self.active:
+            raise ValueError('请在通话和批次结束后导入任务名单。')
+        return self.tasks.import_rows(article_id,local_import_path(path))
+
+    def op_task_preview(self,task_id,contact_id,question=''):
+        return self.tasks.preview(task_id,contact_id,question)
+
+    def _task_settings(self):
+        return digest([self.config,self.voice_provider,self.voice_id])
+
+    def op_task_check(self,task_id,revision):
+        return self.tasks.check(task_id,revision,self.config['dialogue_provider'],self._task_settings())
+
+    def op_task_start(self,task_id,revision,token,scope_checked=False):
+        task=self.tasks.checked_task(task_id,revision,token,scope_checked,self._task_settings())
+        return self._start_batch(self.tasks.runs,token,task['caller_name'],scope_checked,
+                                 bool(task['record_calls']),task['consent_note'],task)
+
+    def op_task_demo_start(self,task_id,revision,token,scope_checked=False):
+        if self.demo_model!='fixture' or self.active or self.batch or (self.sim and self.sim.state!='ended'):
+            raise ValueError('请在空闲的独立模拟工作台演练任务。')
+        task=self.tasks.checked_task(task_id,revision,token,scope_checked,self._task_settings())
+        rows,_=self.tasks.schedule(self.tasks.runs,token,'ark',task['caller_name'],False,'',True,task)
+        qid,cid,number,purpose,signature=rows[0]
+        try:
+            return self._start_call(qid,'manual',scope_checked,signature,
+                                    expected_target=(cid,number,purpose),article_demo=True)
+        except Exception:
+            self.tasks.settle(task_id,'本地演练未能开始，请核对后重新检查。')
+            raise
+
+    def op_task_pause(self,task_id,revision):
+        if not self.batch or (self.batch.task_id,self.batch.task_revision)!=(positive(task_id),positive(revision)):
+            raise ValueError('运行中的任务已变化，请刷新后重试。')
+        return self._stop_batch(self.batch)
+
+    def op_task_cancel(self,task_id,revision):
+        return self.tasks.cancel(task_id,revision)
+
+    def _start_batch(self,runs,article_token,caller_name,notice_scope_checked,record_calls,consent_note,task=None):
         if self.demo_model or self.active or self.batch:raise ValueError('请在空闲的正式工作台启动无人值守。')
         if self.sim and self.sim.state!='ended':raise ValueError('请先结束模拟通话。')
         if not isinstance(caller_name,str) or not caller_name.strip() or len(caller_name)>60:raise ValueError('请填写实际来电单位或服务名称（最多 60 字）。')
         if type(notice_scope_checked) is not bool or type(record_calls) is not bool or not isinstance(consent_note,str) or len(consent_note)>400:
             raise ValueError('请核对批次授权设置。')
         self._refresh_portable_devices()
-        article=self.article_runs.peek(article_token)
+        article=runs.peek(article_token)
         if article['purpose']=='notice' and not notice_scope_checked:
             raise ValueError('请核实本批客户的联系许可涵盖这篇通知。')
         cfg=self.config
+        profile=self.tasks.profile(task) if task else None
+        selected_voice=profile.get('voice_id') if profile and cfg['dialogue_provider']=='ark' else ''
+        if selected_voice and self.voice_provider=='local' and selected_voice not in voices.local_voices():
+            raise ValueError('本机没有助手选定的音色，请重新选择音色或配置对应服务。')
         if any(type(cfg[k]) is not int for k in ('input_id','output_id')):raise ValueError('请先选择这台电脑的来话与回话音频端点。')
         if record_calls and (not cfg['caller_device'] or not cfg['agent_device'] or cfg['agent_device']==cfg['caller_device']):
             raise ValueError('请先选择两条独立的录音端点。')
@@ -610,17 +699,36 @@ class Service:
         phone=android_phone.connected_phone()
         from guided_voice import _rate,_sound
         sd=_sound();_rate(sd,cfg['input_id'],'input');_rate(sd,cfg['output_id'],'output')
-        if self.portable_path and caller_name.strip()!=cfg['caller_name']:self.op_settings(caller_name=caller_name.strip())
-        tasks=self.article_runs.activate(article_token)
+        if not task and self.portable_path and caller_name.strip()!=cfg['caller_name']:self.op_settings(caller_name=caller_name.strip())
+        tasks,identity=self.tasks.schedule(runs,article_token,cfg['dialogue_provider'],caller_name.strip(),
+                                           record_calls,consent_note.strip(),notice_scope_checked,task)
         b=auto_calls.Batch(self,tasks,phone,caller_name.strip(),record_calls,consent_note.strip(),notice_scope_checked)
+        if task:
+            b.ring_timeout=task['ring_timeout']
+            b.interval_seconds=task['interval_seconds']
+        if profile:
+            b.template=profile['template']
+        if selected_voice:
+            b.voice_id=selected_voice
+            if self.voice_provider=='local':b.prompt_voice=selected_voice
+        b.task_id,b.task_revision=identity
         self.batch=b
-        threading.Thread(target=b.run,daemon=True).start()
+        try:
+            threading.Thread(target=b.run,daemon=True).start()
+        except Exception:
+            self.batch=None
+            self.tasks.settle(b.task_id,'无法启动任务，请检查设备后重试。')
+            raise
         return {'count':len(tasks)}
 
     def op_unattended_stop(self):
         return self._stop_batch(self.batch)
 
     def _article_task_current(self, queue_id, revision):
+        task=self.tasks.for_queue(queue_id)
+        if task and task['assistant_id']:
+            try:self.tasks.profile(task)
+            except ValueError:return False
         with self.db._db() as db:
             return current_task(db,queue_id,revision)
 
@@ -673,7 +781,8 @@ class Service:
             if self.demo_model=='fixture':name='离线模拟模型'
             self.db.log('permission',f'坐席已登记本通必要问句与文章段落交由 {name} 处理的授权。',call['id'],call['contact_id'])
         if not call['recording_consent']:
-            self.db.log('permission','坐席已登记本通 AI、录音及云处理同意。',call['id'],call['contact_id'])
+            message='已登记本机模拟通话同意。' if self.demo_model else '坐席已登记本通 AI、录音及云处理同意。'
+            self.db.log('permission',message,call['id'],call['contact_id'])
         return True
 
     def op_revoke(self):
@@ -767,7 +876,8 @@ class Service:
                             and (not live or auth['gemini_consent_at'])
                             and current_task(db,call['queue_id'],row['article_basis']))
         lookup=None if live or self.demo_model=='fixture' else create_lookup(self.config['ark_key'])
-        dialogue=ArticleDialogue(self.articles.get(call['article_id'],call['article_version']),json.loads(row['params_json']),
+        task=self.tasks.for_queue(call['queue_id'])
+        dialogue=self.tasks.dialogue(task,self.articles.get(call['article_id'],call['article_version']),json.loads(row['params_json']),
                 customer_name=call['name'],is_current=permitted,lookup=lookup,
                 record=lambda event,plan:self.article_runs.record(ident,event,plan))
         self.voice_token=token
@@ -999,6 +1109,10 @@ class Service:
         if h:h.stop.set()
         self.handset=None
         self.active=self.serial=self.disposition=None
+        if not self.batch:
+            task=self.tasks.for_queue(call['queue_id'])
+            if task:
+                self.tasks.settle(task['id'],'已登记当前通话，剩余名单请重新检查。')
         if recording_error:
             self.db.log('error','通话已保存，录音保存失败。',ident,call['contact_id'])
             self.notify('error','通话已保存，录音保存失败。'+recording_error)
@@ -1037,7 +1151,9 @@ class Service:
             article=self.article_runs.detail(db,ident)
             pending=bool(db.execute('SELECT 1 FROM pending_recording_deletions WHERE call_id=?',(ident,)).fetchone())
             history=read_history(db,ident) if call['historical'] and not article else {}
-        return {'call':call,'article':article,'pending_media_delete':pending,**history}
+        task=self.tasks.for_queue(call['queue_id'])
+        context={k:task[k] for k in ('id','name','assistant_name','goal')} if task else None
+        return {'call':call,'article':article,'task':context,'pending_media_delete':pending,**history}
 
     def _editable_call(self,call_id):
         ident=positive(call_id)

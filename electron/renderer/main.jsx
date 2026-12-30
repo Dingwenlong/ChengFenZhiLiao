@@ -1,10 +1,14 @@
 import React,{useCallback,useEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
-import {AlertCircle,BookUser,Check,Headset,RefreshCw,Settings,X,AudioLines,BookOpenText,History,Mic} from 'lucide-react';
+import {AlertCircle,BookUser,Check,Headset,RefreshCw,Settings,X,AudioLines,BookOpenText,History,Mic,
+  ListChecks,CalendarClock,Bot} from 'lucide-react';
 import {Btn,FormDialog,readError,request} from './shared';
 import Archive from './archive';
 import Articles from './articles';
 import Contacts,{emptyContactSearch} from './contacts';
+import Tasks from './tasks';
+import Followups from './followups';
+import Assistants from './assistants';
 import DeviceSettings from './settings';
 import WindowControls from './titlebar';
 import LiveHome from './live-home';
@@ -15,11 +19,12 @@ import './styles.css';
 import './window.css';
 
 const nav=[
-  ['live','现场',AudioLines], ['articles','话术手册',BookOpenText],
-  ['archive','通话记录',History], ['sim','模拟通话',Mic],
+  ['live','现场',AudioLines], ['tasks','任务中心',ListChecks], ['contacts','客户资料',BookUser],
+  ['followups','跟进',CalendarClock], ['archive','通话记录',History],
+  ['assistants','AI 助手',Bot], ['articles','话术手册',BookOpenText], ['sim','模拟通话',Mic],
 ];
-const utilities=[['contacts','客户资料',BookUser],['settings','设备设置',Settings]];
-const routes=new Set([...nav.map(([key])=>key),'contacts','settings']);
+const utilities=[['settings','设备设置',Settings]];
+const routes=new Set([...nav,...utilities].map(([key])=>key));
 function currentRoute(){
   const slug=window.location.hash.slice(1).replace(/^\//,'');
   return slug === 'desk' ? 'contacts' : routes.has(slug) ? slug : 'live';
@@ -53,6 +58,22 @@ class ErrorBoundary extends React.Component {
 }
 function App(){
  const [page,setPage]=usePageRoute();
+ const [target,setTarget]=useState({});
+ const leave=useRef(null);
+ const registerLeaveGuard=useCallback(guard=>{
+   leave.current=guard;
+   return ()=>{if(leave.current===guard)leave.current=null;};
+ },[]);
+ function go(route,value=null){
+   setTarget({route,value});
+   if(route==='archive')setHistoryContact(null);
+   setPage(route);
+ }
+ function navigate(route){
+   if(route===page)return;
+   if(leave.current)leave.current(()=>go(route));
+   else go(route);
+ }
  const [contactQuery,applyContactQuery]=useState(emptyContactSearch);
  const [activity,setActivity]=useState(null),activitySeq=useRef(0);
  const refreshActivity=useCallback(async()=>{
@@ -71,7 +92,8 @@ function App(){
      if(e.event==='phone_state'){++activitySeq.current;setActivity(null);refresh().catch(()=>{});return}
      if(e.event==='activity'){refreshActivity().catch(()=>{});return}
      if(e.event==='handoff')setPersistent({callId:e.call_id,message:e.message});
-     notify(e.message,e.event==='error');
+     // The conversation already displays the outcome when a trial ends.
+     if(!(e.event==='changed'&&e.message?.startsWith('模拟通话结束：')))notify(e.message,e.event==='error');
      if(e.event!=='status')refresh().catch(()=>{});
    });
    const timer=setInterval(()=>{if(!document.hidden)refresh().catch(()=>{})},60000);
@@ -92,15 +114,17 @@ function App(){
    if(result)notify(`新增 ${result.added} 位客户，重复 ${result.duplicate} 条，无效 ${result.invalid} 条。`);
  })}
  function saveContactTemplate(){return act(async()=>{if(await window.desk.saveTemplate('contacts'))notify('模板已保存。')})}
- function showContactHistory(row){setHistoryContact({id:row.id,name:row.name||'客户'});setPage('archive')}
+ function showContactHistory(row){setTarget({});setHistoryContact({id:row.id,name:row.name||'客户'});setPage('archive')}
  const windowError=useCallback(error=>notify(readError(error),true),[notify]);
- const common={s,act,dialog,notify,refresh};
+ const common={s,act,dialog,notify,refresh,go,openCall:id=>go('archive',id),
+   openFollowup:person=>go('followups',person),openTask:id=>go('tasks',id)};
  function link([route,label,Icon]){
    const current=page===route;
    return <button type="button" key={route} id={'nav-'+route} aria-label={label} title={label}
      aria-current={current?'page':undefined} className={current?'sel':''}
-     onClick={()=>{if(route==='archive')setHistoryContact(null);setPage(route)}}>
+     onClick={()=>navigate(route)}>
      <Icon size={17} strokeWidth={1.8}/><span>{label}</span>
+     {route==='followups'&&s?.crm?.due>0&&<i className="nav-due">{Math.min(s.crm.due,99)}{s.crm.due>99?'+':''}</i>}
    </button>;
  }
  function workspace(){
@@ -109,15 +133,19 @@ function App(){
      <Btn icon={RefreshCw} onClick={()=>refresh().catch(()=>{})}>重新连接</Btn>
    </div>;
    if(!s)return <div className="offline">正在打开本地工作区…</div>;
-   if(page==='live')return <LiveHome {...common} go={setPage} s={activity?{...s,...activity}:s}
+   const initial=page===target.route?target.value:null;
+   if(page==='live')return <LiveHome {...common} s={activity?{...s,...activity}:s}
      controls={s.active?<CallControls s={s} act={act} dialog={dialog} showContact/>:null}/>;
    return <main aria-labelledby={'nav-'+page} className={'page-body page-'+page} key={page}>
-     {page==='contacts'?<Contacts {...common} go={setPage} importContacts={importContacts}
+     {page==='tasks'?<Tasks {...common} initialId={initial} registerLeaveGuard={registerLeaveGuard}/>:
+       page==='assistants'?<Assistants {...common} registerLeaveGuard={registerLeaveGuard}/>:
+       page==='followups'?<Followups {...common} initial={typeof initial==='object'?initial:null} initialTab={initial}/>:
+       page==='contacts'?<Contacts {...common} importContacts={importContacts}
        saveContactTemplate={saveContactTemplate} showHistory={showContactHistory}
        query={contactQuery} applyQuery={applyContactQuery}/>:
        page==='articles'?<Articles {...common}/>:
-       page==='archive'?<Archive {...common} contact={historyContact} clearContact={()=>setHistoryContact(null)}/>:
-       page==='sim'?<SimCall s={s} go={setPage} refresh={refresh} notify={notify}/>:<DeviceSettings {...common}/>}
+       page==='archive'?<Archive {...common} initialId={initial} contact={historyContact} clearContact={()=>setHistoryContact(null)}/>:
+       page==='sim'?<SimCall s={s} go={go} refresh={refresh}/>:<DeviceSettings {...common}/>}
    </main>;
  }
  return <div className="app-shell" aria-busy={pending}>
@@ -129,7 +157,7 @@ function App(){
    </header>
    {s?.active&&persistent?.callId===s.active.id&&<div className="handoff" role="alert">
      <Headset size={16}/>{persistent.message}
-     {page!=='live'&&<button className="back-to-call" onClick={()=>setPage('live')}>回到现场</button>}
+     {page!=='live'&&<button className="back-to-call" onClick={()=>navigate('live')}>回到现场</button>}
      <button aria-label="关闭接手通知" onClick={()=>setPersistent(null)}><X size={15}/></button>
    </div>}
    {workspace()}

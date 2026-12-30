@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('desk', {
   request, call: request, onEvent, subscribe: onEvent,
   importArticle: () => ipcRenderer.invoke('desk:import-article'),
   importFile: kind => ipcRenderer.invoke('desk:import', kind),
+  importTaskRows: articleId => ipcRenderer.invoke('desk:import','task',articleId),
   saveTemplate: kind => ipcRenderer.invoke('desk:save-template', kind),
   playRecording: callId => ipcRenderer.invoke('desk:play', callId),
   copyActiveNumber: () => ipcRenderer.invoke('desk:copy-active'),

@@ -21,7 +21,7 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
   if (!call) return null;
   const notice=call.purpose==='notice';
   const gemini=call.inference_provider==='gemini_live';
-  const modelName=s.article_demo_enabled?'本机模拟':'火山方舟 DeepSeek-V4.1-Flash';
+  const modelName=s.article_demo_enabled?'本地规则':'火山方舟 DeepSeek-V4.1-Flash';
   const rtc=!gemini&&call.audio_transport==='rtc';
   const audioReady=gemini?Boolean(call.gemini_consent_at):!rtc||Boolean(call.rtc_consent_at);
   const disconnected=call.phone_state==='disconnected';
@@ -52,7 +52,7 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
       title: '登记本次通话同意',
       hint: '先告知本通目的、服务提供方、处理范围和保存期限，按客户实际答复登记。',
       fields: [
-        { key:'consent',type:'checkbox',label:s.article_demo_enabled?'模拟客户同意参与本通本地演练':'客户同意本通 AI 参与、录音及百炼语音转写',required:true },
+        { key:'consent',type:'checkbox',label:s.article_demo_enabled?'客户同意参与本通演练':'客户同意本通 AI 参与、录音及百炼语音转写',required:true },
         ...(call.voice_provider==='fish'?[{key:'fish',type:'checkbox',label:'允许 Fish Audio 合成本通语音',note:'告知客户，实际播报的文字（含本次通知的专属字段）会发送至 Fish Audio。'}]:[]),
         ...(!s.article_demo_enabled?[{key:'arkAnalysis',type:'checkbox',label:'允许通话结束后由方舟 DeepSeek 分析本通转写文字',initial:!!call.ark_analysis_consent_at}]:[]),
         ...(rtc?[{key:'rtc',type:'checkbox',label:'允许火山 RTC 实时传输本通双方语音',initial:!!call.rtc_consent_at}]:[]),
@@ -101,7 +101,7 @@ export default function CallControls({ s, act, dialog, showContact = false }) {
     <div className="live-meta">
       <span aria-live="polite">{phoneLabel}{disconnected&&cause?' · '+cause:''}</span>
       {live&&<span><i className={'small-dot '+(call.recording_consent ? 'allowed' : 'pending')}/>{call.recording_consent ? '本通已获同意' : '等待登记本次同意'}</span>}
-      <span>{s.article_demo_enabled?(notice?'本机模拟':'文字演示'):s.recording ? '正在录音' : '未录音'}</span><span>{s.single_auto?.active?'文章对话中':s.bot?'AI 对话中':'AI 已停止'}</span>
+      <span>{s.article_demo_enabled?'文字对话':s.recording ? '正在录音' : '未录音'}</span><span>{s.single_auto?.active?'文章对话中':s.bot?'AI 对话中':'AI 已停止'}</span>
     </div>
     <div className="article-outcome"><b>{call.article_title} · v{call.article_version}</b>
       {call.article?.suggested_quote&&<p>待坐席核对　“{call.article.suggested_quote}”</p>}</div>

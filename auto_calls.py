@@ -48,6 +48,7 @@ class Handset:
 
 class Batch:
     ring_timeout=45
+    interval_seconds=1
     release_timeout=12
     silence_timeout=45
     call_timeout=600
@@ -56,6 +57,8 @@ class Batch:
         self.s,self.tasks,self.phone=service,tasks,phone
         self.caller,self.record,self.note=caller,record,note
         self.notice_scope_checked=notice_scope_checked
+        self.voice_id=service.voice_id
+        self.template=None
         self.prompt_voice=(voices.DEFAULT if service.config['dialogue_provider']=='gemini_live'
                            or service.voice_provider=='fish' else service.voice_id)
         self.day=date.today()
@@ -65,6 +68,8 @@ class Batch:
         self.keep_line=False
         self.last_activity=0.
         self.status='准备拨号'
+        self.task_id=None
+        self.task_revision=None
 
     def message(self,text):
         if self.status!=text:
@@ -82,6 +87,8 @@ class Batch:
                 with s.lock:
                     if self.cancel.is_set() or s.closed:return
                     if self.day!=date.today():raise ValueError('排期日期已变更，批次结束。')
+                    if self.task_id is not None:
+                        s.tasks.ensure_current(self.task_id,self.task_revision)
                     self.message(f'第 {index}/{len(self.tasks)} 项 · 核对手机和任务')
                     rows=[r for r in s.db.queue() if r['id']==qid and r['status']=='queued']
                     if not rows:
@@ -95,7 +102,9 @@ class Batch:
                                                expected_target=(contact,number,purpose))['call_id']
                     self.message(f'第 {index}/{len(self.tasks)} 项 · 等待手机接通')
                 self.one_call(self.call_id,recognize,revision)
-                if self.cancel.wait(.5):return
+                if index<len(self.tasks):
+                    self.message(f'本通已结束 · 等待 {self.interval_seconds} 秒后核对下一项')
+                    if self.cancel.wait(self.interval_seconds):return
             with s.lock:self.message('本批名单已处理完毕')
         except Exception as exc:
             with s.lock:
@@ -114,6 +123,8 @@ class Batch:
             with s.lock:
                 if s.batch is self:
                     s.batch_status=self.status;s.batch=None
+                    if self.task_id is not None:
+                        s.tasks.settle(self.task_id, self.status)
                     s.notify('phone_state',self.status)
 
     def one_call(self,cid,recognize,revision):
@@ -176,6 +187,8 @@ class Batch:
                 if self.record and cfg['auto_analyze']:
                     external.append('录音由北京百炼转写，转写文字由火山方舟分析')
                 purpose='向您介绍产品' if c['purpose']=='product' else '向您传达您已同意接收的通知'
+                purpose={'appointment':'向您核对预约信息','after_sales':'了解您的售后服务需求',
+                         'follow_up':'了解您的服务体验'}.get(self.template,purpose)
                 disclosure='。'.join(external)
                 prompt=f'您好，我是{self.caller}的人工智能语音助手，本次来电是为了{purpose}。{disclosure}。{self.note}请完整说出您是否接受上述安排。'
                 self.message('已接通 · 正在本机征询本次通话同意')

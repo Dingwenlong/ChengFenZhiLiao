@@ -30,18 +30,18 @@ export default function ArticleDemo({s, refresh}) {
     } catch(e){setError(readError(e));}
     finally{pending.current=false;setBusy(false);}
   }
-  return <section className="sdk-demo" aria-label="模拟文章演练">
-    <header><b><Bot size={17}/>模拟客户</b><span>文章对话 · 本机模拟</span></header>
+  return <section className="sdk-demo" aria-label="本通对话">
+    <header><b><Bot size={17}/>本通对话</b></header>
     {callId ? <>
       {!!turns.length&&<div className="sdk-turns" ref={thread} aria-label="文章对话记录">{turns.map(turn=><article key={turn.turn_id}>
-        {turn.question&&<p>模拟客户　{turn.question}</p>}<strong>{turn.text}</strong>
+        {turn.question&&<p>客户　{turn.question}</p>}<strong>{turn.text}</strong>
         <small>{(turn.citations||[]).map(c=>c.location||'第 '+c.paragraph+' 段').join('、')}</small>
       </article>)}</div>}
       {enabled ? <form onSubmit={submit}>
-        <input aria-label="模拟客户输入" placeholder="模拟客户发言" maxLength={500} value={text} disabled={busy} onChange={e=>setText(e.target.value)}/>
-        <button type="submit" disabled={busy||!text.trim()}><Send size={15}/>{busy?'处理中':'提交客户发言'}</button>
+        <input aria-label="客户发言" placeholder="输入客户发言" maxLength={500} value={text} disabled={busy} onChange={e=>setText(e.target.value)}/>
+        <button type="submit" disabled={busy||!text.trim()}><Send size={15}/>{busy?'处理中':'发送'}</button>
       </form> : <p>{s.runtime?.phase==='handoff'?'坐席可接手继续沟通。':'确认接通并登记授权后，可开始文章对话。'}</p>}
-    </> : <p>在「模拟拨前检查」选择文章和模拟客户，开始文字演练。</p>}
+    </> : <p>请先在拨前检查中选择文章和客户。</p>}
     {error&&<p role="alert">{error}</p>}
   </section>;
 }

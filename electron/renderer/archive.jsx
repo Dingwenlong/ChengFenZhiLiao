@@ -33,13 +33,13 @@ function ArchiveRow({call, open}) {
   </li>;
 }
 
-export default function Archive({s, act, dialog, contact, clearContact}) {
+export default function Archive({s, act, dialog, contact, clearContact,initialId=null,openFollowup,openTask}) {
   const [search, setSearch] = useState('');
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [page, setPage] = useState(1);
-  const [picked, setPicked] = useState(null);
-  const [showDetail, setShowDetail] = useState(false);
+  const [picked, setPicked] = useState(initialId);
+  const [showDetail, setShowDetail] = useState(initialId!=null);
   const [detail, setDetail] = useState(null);
   const [loadError, setLoadError] = useState('');
   const [retry, setRetry] = useState(0);
@@ -125,10 +125,11 @@ export default function Archive({s, act, dialog, contact, clearContact}) {
           <button type="button" ref={backButton} aria-label="返回通话记录列表" onClick={() => setShowDetail(false)}>
             <ChevronLeft size={18} aria-hidden="true"/>返回列表
           </button>
+          {detail?.task&&<button type="button" onClick={()=>openTask(detail.task.id)}>所属任务 · {detail.task.name}</button>}
         </div>
         <article className="reader" key={picked}>
           {loadError ? <div role="alert"><p>{loadError}</p><Btn onClick={() => {setLoadError(''); setRetry(n => n+1);}}>重新读取</Btn></div>
-            : detail?.call?.id === picked && picked != null ? <ArchiveDetail detail={detail} s={s} act={act} dialog={dialog}/>
+            : detail?.call?.id === picked && picked != null ? <ArchiveDetail detail={detail} s={s} act={act} dialog={dialog} openFollowup={openFollowup}/>
             : showDetail && <p role="status">正在读取通话明细…</p>}
         </article>
       </section>

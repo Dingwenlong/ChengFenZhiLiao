@@ -262,11 +262,8 @@ class Store:
                     db.execute(f"""INSERT OR IGNORE INTO article_receipts(call_id,{','.join(fields)})
                         SELECT c.id,{values} FROM calls c JOIN daily_queue q ON q.id=c.queue_id
                         JOIN notice_receipts n ON n.call_id=c.id WHERE q.article_id IS NOT NULL AND c.purpose='notice'""")
-            db.execute("""UPDATE contacts
-                SET permission='allowed',
-                    evidence=CASE WHEN trim(evidence)='' THEN '导入默认许可' ELSE evidence END,
-                    permission_updated_at=COALESCE(permission_updated_at,created_at)
-                WHERE permission='pending'""")
+            # Import defaults apply to new numbers only. Keep existing pending
+            # and blocked decisions from the original customer database.
             db.execute('INSERT OR REPLACE INTO article_workspace(id,historical_call_limit) VALUES(1,?)',(limit,))
         return limit
 
@@ -278,6 +275,12 @@ class Store:
         return open_db(self.path, write)
 
     def import_file(self, path):
+        with self.contact_rows(path) as rows:
+            return self._import_rows(rows, Path(path).name)
+
+    @staticmethod
+    @contextmanager
+    def contact_rows(path):
         path = Path(path)
         if path.suffix.lower() == ".xlsx":
             try:
@@ -286,9 +289,10 @@ class Store:
                 raise ValueError("这台电脑暂不支持 XLSX，请另存为 CSV。") from exc
             book = load_workbook(path, read_only=True, data_only=True)
             try:
-                return self._import_rows(book.active.values, path.name)
+                yield book.active.values
             finally:
                 book.close()
+            return
         if path.suffix.lower() != ".csv":
             raise ValueError("请选择 CSV 或 XLSX 文件。")
         raw = path.read_bytes()
@@ -299,7 +303,7 @@ class Store:
                 text = raw.decode("gb18030")
             except UnicodeDecodeError as exc:
                 raise ValueError("请将 CSV 另存为 UTF-8 或 GB18030。") from exc
-        return self._import_rows(csv.reader(io.StringIO(text, newline=""), strict=True), path.name)
+        yield csv.reader(io.StringIO(text, newline=""), strict=True)
 
     def _import_rows(self, rows, source):
         rows = iter(rows)

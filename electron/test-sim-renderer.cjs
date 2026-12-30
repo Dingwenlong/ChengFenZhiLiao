@@ -118,7 +118,7 @@ async function workbench(t){
 
 test('simulated Gemini sessions require a key and a new opt-in for every call',async t=>{
   const {desk,emit,query,window}=await workbench(t);
-  const article={id:5,title:'模拟话术',version:2,fields:[],enabled:true};
+  const article={id:5,title:'到店提醒',version:2,fields:[],enabled:true};
   const requests=[];
   const optIn=()=>query('.sim-setup input[type=checkbox]');
   const button=label=>[...window.document.querySelectorAll('button')].find(b=>b.textContent===label);
@@ -142,17 +142,20 @@ test('simulated Gemini sessions require a key and a new opt-in for every call',a
     throw Error('Unexpected request '+op);
   };
   async function start(){
-    button('模拟来电').click();
+    button('发起来电').click();
     await until(()=>button('坐席挂断')&&!button('坐席挂断').disabled,'simulated call did not start');
+    assert.equal(query('.sim-call').textContent.match(/模拟/g)?.length,1);
   }
   async function reset(){
     button('坐席挂断').click();
     await until(()=>button('再来一通')&&!button('再来一通').disabled,'simulated hangup failed');
     button('再来一通').click();
-    await until(()=>button('模拟来电')&&!button('模拟来电').disabled,'simulation did not reset');
+    await until(()=>button('发起来电')&&!button('发起来电').disabled,'simulation did not reset');
   }
   update({dialogue_provider:'ark',has_gemini_key:true});
   await until(()=>query('.sim-setup'),'simulation setup missing');
+  assert.equal(query('.sim-head h2').textContent,'模拟通话');
+  assert.doesNotMatch(query('.sim-setup').textContent,/模拟/);
   assert.equal(optIn(),null);
   const select=query('[aria-label="本通文章"]');
   select.value=String(article.id);
@@ -165,12 +168,12 @@ test('simulated Gemini sessions require a key and a new opt-in for every call',a
   const ordinary={article_id:article.id,params:{},customer_name:''};
   await start();
   assert.deepEqual(requests[0],ordinary);
-  assert.match(query('.sim-head').textContent,/本地离线演练/);
+  assert.match(query('.sim-head').textContent,/本地规则/);
   await reset();
   update({dialogue_provider:'gemini_live',has_gemini_key:true});
   await until(()=>optIn()&&!optIn().disabled,'configured key did not enable opt-in');
   assert.equal(optIn().checked,false);
-  assert.match(query('.sim-setup').textContent,/授权本次模拟通话连接 Google Gemini 4 Live/);
+  assert.match(query('.sim-setup').textContent,/仅本次授权连接 Google Gemini 4 Live/);
   assert.match(query('#sim-gemini-disclosure').textContent,/虚构资料.*原始录音.*文字.*文章标准段落.*API 费用/);
   optIn().click();
   await until(()=>optIn().checked,'authorization failed');
@@ -181,7 +184,7 @@ test('simulated Gemini sessions require a key and a new opt-in for every call',a
   assert.equal(optIn().checked,false);
   await start();
   assert.deepEqual(requests[2],ordinary);
-  assert.match(query('.sim-head').textContent,/本地离线演练/);
+  assert.match(query('.sim-head').textContent,/本地规则/);
 });
 
 test('a pending Gemini simulation turn can be hung up without showing a late error',async t=>{

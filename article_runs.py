@@ -21,6 +21,11 @@ CREATE TABLE IF NOT EXISTS article_batches (
     id INTEGER PRIMARY KEY, article_id INTEGER NOT NULL, version INTEGER NOT NULL,
     day TEXT NOT NULL, checked_at TEXT NOT NULL, fingerprint TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS task_runs (
+    batch_id INTEGER PRIMARY KEY REFERENCES article_batches(id),
+    task_id INTEGER NOT NULL, scope_checked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS task_runs_by_task ON task_runs(task_id);
 CREATE TABLE IF NOT EXISTS article_turns (
     id INTEGER PRIMARY KEY,call_id INTEGER NOT NULL REFERENCES calls(id),turn_id TEXT NOT NULL,
     event TEXT NOT NULL,at TEXT NOT NULL,text TEXT NOT NULL,question TEXT NOT NULL,
@@ -78,11 +83,12 @@ class ArticleRuns:
         day = date.today().isoformat()
         with self.store._db() as db:
             people = db.execute(PERSON+" WHERE permission='allowed' ORDER BY id").fetchall()
-            existing = {r['contact_id']:r for r in db.execute('SELECT * FROM daily_queue WHERE day=? AND article_id=?',(day,article_id))}
+            existing = {r['contact_id']:r for r in db.execute('''SELECT q.*,r.task_id FROM daily_queue q
+                LEFT JOIN task_runs r ON r.batch_id=q.article_batch_id WHERE q.day=? AND q.article_id=?''',(day,article_id))}
             result = []
             for p in people:
                 prior = existing.get(p['id'])
-                if prior and prior['status'] != 'queued':
+                if prior and (prior['status'] != 'queued' or prior['task_id'] is not None):
                     continue
                 params = {'姓名': p['name']} if '姓名' in article['fields'] and p['name'] else {}
                 if prior and prior['article_version'] == article['version']:
@@ -90,7 +96,7 @@ class ArticleRuns:
                 result.append(dict(contact_id=p['id'],name=p['name'],phone=p['phone'],scheduled=bool(prior),params=params))
             return result
 
-    def _review(self, db, article, recipients, day):
+    def _review(self, db, article, recipients, day, task_id=None):
         issues = list(inspect_article(article['body'],article['purpose']))
         def block(location,message,fix):
             issues.append(dict(severity='error',location=location,message=message,fix=fix))
@@ -124,10 +130,14 @@ class ArticleRuns:
                     block(name,'缺少或无效的客户字段：'+k,'填写本客户的'+k+'。')
                 else:
                     params[k] = value.strip()
-            prior = db.execute('SELECT id,status,article_basis,params_json FROM daily_queue WHERE day=? AND contact_id=? AND article_id=?',
+            prior = db.execute('''SELECT q.id,q.status,q.article_basis,q.params_json,r.task_id FROM daily_queue q
+                               LEFT JOIN task_runs r ON r.batch_id=q.article_batch_id
+                               WHERE q.day=? AND q.contact_id=? AND q.article_id=?''',
                                (day,cid,article['id'])).fetchone()
             if prior and prior['status'] != 'queued':
                 block(name,'今天已处理过这篇文章。','移除此客户以避免重复外呼。')
+            elif prior and prior['task_id'] not in (None, task_id):
+                block(name,'今天已有其他任务安排这篇文章。','在任务中心核对原任务后再安排。')
             signature = task_signature(article['id'], article['version'], person, params)
             checked.append(dict(contact_id=cid,phone=person['phone'],params=params,signature=signature))
             fingerprints.append([cid,signature,list(prior) if prior else None])
@@ -135,16 +145,16 @@ class ArticleRuns:
             block('今日名单','当日排期超过 300 位不同客户。','缩小本批名单或调整排期。')
         return issues, checked, digest([day,article['id'],article['version'],fingerprints])
 
-    def check(self, article_id, recipients):
+    def check(self, article_id, recipients, *, task_id=None):
         self.checked = None
         article = self.book.get(article_id)
         day = date.today().isoformat()
         with self.store._db() as db:
-            issues, people, stamp = self._review(db,article,recipients,day)
+            issues, people, stamp = self._review(db,article,recipients,day,task_id)
         token = None
         if not any(i['severity']=='error' for i in issues):
             token = secrets.token_urlsafe(24)
-            self.checked = (token,article,recipients,stamp)
+            self.checked = (token,article,recipients,stamp,task_id)
         return dict(token=token,issues=issues,count=len(people),title=article['title'],version=article['version'],purpose=article['purpose'])
 
     def peek(self, token):
@@ -152,12 +162,14 @@ class ArticleRuns:
             raise ValueError('请先对当前文章和名单完成拨前检查。')
         return self.checked[1]
 
-    def activate(self, token):
+    def activate(self, token, *, on_schedule=None):
         article = self.peek(token)
-        _, _, recipients, previous = self.checked
+        _, _, recipients, previous, task_id = self.checked
+        if task_id is not None and on_schedule is None:
+            raise ValueError('请从任务中心确认本次外呼。')
         day = date.today().isoformat()
         with self.store._db(write=True) as db:
-            issues, people, stamp = self._review(db,article,recipients,day)
+            issues, people, stamp = self._review(db,article,recipients,day,task_id)
             if stamp != previous or any(i['severity']=='error' for i in issues):
                 raise ValueError('文章、名单或客户资料已变化，请重新检查。')
             aid, version, purpose = article['id'],article['version'],article['purpose']
@@ -176,6 +188,8 @@ class ArticleRuns:
                         params_json,article_id,article_version,article_batch_id,article_basis)
                         VALUES(?,?,'queued',?,?,?,?,?,?)""",(day,cid,purpose,params,aid,version,batch,signature)).lastrowid
                 tasks.append((qid,cid,p['phone'],purpose,signature))
+            if on_schedule:
+                on_schedule(db, batch, article, tasks)
         self.checked = None
         return tasks
 

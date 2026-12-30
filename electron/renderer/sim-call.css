@@ -1,6 +1,6 @@
 /* The rehearsal keeps customer details and the outgoing audio route side by side. */
 .sim-call {
-  --sim-pad: clamp(22px, 2.4vw, 36px);
+  --sim-pad: clamp(24px, 3vw, 42px);
   --sim-green: var(--accent);
   --sim-ink: var(--ink);
   --sim-muted: var(--muted);
@@ -28,11 +28,20 @@
   text-overflow: ellipsis;
   overflow: hidden;
 }
-.sim-head p {
+.sim-head p, .sim-line-info {
   color: var(--sim-muted);
-  font-size: 14px;
-  margin-top: 6px;
-  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.sim-head p {
+  margin-top: 4px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.sim-line-info, .sim-section-heading label, .sim-material .field > span, .sim-route, .sim-route-strip span {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
 }
 .sim-link {
   display: inline-flex;
@@ -54,21 +63,25 @@
 }
 .sim-prep {
   display: grid;
-  grid-template-columns: minmax(0, 1.28fr) minmax(355px, 1fr);
+  grid-template-columns: 1fr 1fr;
   grid-template-rows: minmax(0, 1fr);
+  height: clamp(404px, 60vh, 560px);
 }
-.sim-material, .sim-connection {
+.sim-material {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 24px;
   padding: var(--sim-pad);
   min-width: 0;
   overflow-y: auto;
 }
-.sim-prep h3 { font-size: 17px; font-weight: 650; }
-.sim-section-heading { min-height: 24px; }
+.sim-section-heading { margin-bottom: 8px; }
 .sim-material .field { margin: 0; min-width: 0; gap: 8px; }
-.sim-material .field > span { color: var(--sim-ink); overflow-wrap: anywhere; }
+.sim-material .field > span, .sim-section-heading label {
+  color: var(--sim-ink); font-size: 14px; font-weight: 550; overflow-wrap: anywhere;
+}
+.sim-material .field > span small { font-weight: 400; color: var(--sim-muted); }
+.sim-section-heading label svg, .sim-material .field > span svg { color: var(--sim-muted); }
 .sim-material input, .sim-material select, .sim-say input {
   font-size: 14px;
   min-height: 43px;
@@ -81,32 +94,46 @@
   gap: 16px;
 }
 .sim-connection {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 24px 28px;
+  color: #e0e5f7;
   border-left: 1px solid var(--sim-line);
-  background: var(--surface);
+  background: #030409;
 }
-.sim-route {
-  background: var(--accent-soft);
-  border-radius: var(--radius-md);
-  color: var(--sim-green);
-  padding: 18px 20px;
+.sim-connection > .liquid-orb {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
 }
-.sim-route-strip { display: flex; align-items: center; gap: 9px; margin-bottom: 12px; }
-.sim-route-strip span { height: 1px; background: var(--line-strong); flex: 1; }
-.sim-route strong { font-size: 16px; }
-.sim-route p { margin-top: 4px; color: var(--ink-soft); }
-.sim-route p, .sim-tip, .sim-permission { font-size: 13px; line-height: 1.75; }
+.sim-connection::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: linear-gradient(#040710b8,transparent 24%,transparent 76%,#040710c9);
+}
+.sim-route, .sim-route-strip { font-size: 13px; text-shadow: 0 1px 5px #000; }
+.sim-route-strip { display: flex; align-items: center; gap: 16px; }
+.sim-route-strip i {
+  height: 1px;
+  flex: 1;
+  background: linear-gradient(90deg,#8897cd40,#b5c7ffaf,#8897cd40);
+}
+.sim-route-strip span:first-child { gap: 12px; }
+.sim-tip, .sim-permission { font-size: 13px; line-height: 1.65; }
 .sim-tip, #sim-gemini-disclosure { color: var(--sim-muted); }
-.sim-material > .sim-tip {
-  padding-top: 16px;
-  border-top: 1px solid var(--sim-line);
-  margin-top: auto;
-}
+.sim-material > .sim-tip { margin: 0; }
 .sim-permission .check-row { margin: 0; font-weight: 600; line-height: 1.6; }
 .sim-permission input { margin: 3px 0 0; width: 16px; height: 16px; flex: none; accent-color: var(--sim-green); }
 .sim-permission .check-row:has(:disabled) { color: var(--sim-muted); cursor: not-allowed; }
 #sim-gemini-disclosure { margin: 6px 0 0 25px; }
 #sim-gemini-disclosure p + p { margin-top: 6px; }
-.sim-actions { margin-top: auto; }
+.sim-actions { margin-top: auto; padding-top: 4px; }
 .sim-actions .btn { width: 100%; min-height: 44px; }
 .sim-empty {
   display: flex;
@@ -118,10 +145,25 @@
   padding: 16px 0;
   text-align: center;
 }
-.sim-empty > svg { color: var(--sim-green); margin-bottom: 8px; }
+.sim-book {
+  display: grid;
+  place-items: center;
+  width: 66px;
+  height: 66px;
+  color: var(--sim-green);
+  background: var(--accent-soft);
+  border-radius: 50%;
+  margin-bottom: 10px;
+}
 .sim-empty strong { font-size: 17px; }
-.sim-empty p { color: var(--sim-muted); font-size: 13px; }
 .sim-empty .btn { margin-top: 12px; }
+.sim-wait strong { max-width: 100%; overflow-wrap: anywhere; font-size: 19px; }
+.sim-call .sim-wait .liquid-orb {
+  width: clamp(180px,32vh,320px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  mask-image: radial-gradient(circle closest-side, black 76%, transparent 100%);
+}
 
 /* Speech and call-control actions occupy separate rows throughout the call. */
 .sim-phase {
@@ -135,6 +177,7 @@
 }
 .sim-phase:not(:has(.liquid-orb))::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
 .sim-phase.phase-ringing { color: var(--warn); }
+.sim-phase.phase-recording { color: var(--danger); }
 .sim-phase.phase-ended { color: var(--sim-muted); }
 .sim-room, .sim-thread { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; }
 .sim-thread {
@@ -147,13 +190,15 @@
 .sim-thread article + article { margin-top: 22px; }
 .sim-customer, .sim-reply { max-width: min(80%, 720px); gap: 6px; }
 .sim-customer { align-self: flex-end; align-items: flex-end; }
-.sim-customer span, .sim-reply span, .sim-reply small {
+.sim-customer span, .sim-customer small, .sim-reply span, .sim-reply small {
   display: flex;
   align-items: center;
   gap: 6px;
   color: var(--sim-muted);
   font-size: 12.5px;
+  overflow-wrap: anywhere;
 }
+.sim-customer span svg { flex: none; }
 .sim-reply span { color: var(--sim-green); font-weight: 600; }
 .sim-question, .sim-answer {
   color: var(--sim-ink);
@@ -166,16 +211,6 @@
   border-radius: 3px 13px 13px;
 }
 .sim-question { background: var(--accent-soft); border-radius: 13px 3px 13px 13px; }
-.sim-heard {
-  color: var(--sim-muted);
-  font-size: 13px;
-  padding: 8px var(--sim-pad);
-  background: var(--surface-subtle);
-  max-height: 72px;
-  overflow: auto;
-  overflow-wrap: anywhere;
-}
-.sim-heard strong { color: var(--sim-green); margin-right: 7px; }
 .sim-compose, .sim-controls {
   padding: 16px var(--sim-pad);
   border-top: 1px solid var(--sim-line);
@@ -185,7 +220,6 @@
 .sim-say input { flex: 1; }
 .sim-controls { background: var(--surface); padding-block: 13px; }
 .sim-hangup { gap: 8px; }
-.sim-playback small { color: var(--sim-muted); }
 .sim-playback .btn { margin-left: -12px; }
 .sim-ended { font-size: 14px; font-weight: 600; color: var(--sim-muted); }
 .sim-error {
@@ -204,16 +238,14 @@
 
 @media (max-height: 760px) {
   .sim-call { --sim-pad: 20px; gap: 14px; }
-  .sim-material, .sim-connection { gap: 15px; }
-  .sim-route { padding: 14px 16px; }
-  .sim-route-strip { margin-bottom: 7px; }
+  .sim-material { gap: 16px; }
+  .sim-connection { padding: 18px 22px; }
   .sim-compose, .sim-controls { padding-block: 11px; }
 }
 @media (max-width: 800px) {
-  .sim-prep { display: block; overflow-y: auto; }
-  .sim-connection { border-left: 0; border-top: 1px solid var(--sim-line); }
-  .sim-material, .sim-connection { overflow: visible; }
-  .sim-playback small { display: none; }
+  .sim-prep { display: block; overflow-y: auto; height: auto; }
+  .sim-connection { border-left: 0; border-top: 1px solid var(--sim-line); min-height: 260px; }
+  .sim-material { overflow: visible; }
 }
 @media (max-width: 640px), (max-height: 520px) {
   .sim-room { flex: auto; }

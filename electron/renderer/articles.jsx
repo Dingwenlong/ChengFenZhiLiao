@@ -8,7 +8,7 @@ const newDraft = {title:'', body:'', purpose:'', source:'粘贴正文'};
 
 export function Citations({items = []}) {
   return items.map((item,index) => <blockquote className="article-citation" key={index}>
-    <small>{item.location || (item.paragraph ? '第 '+item.paragraph+' 段' : '引用原文')}</small>
+    <small>{item.title&&('《'+item.title+'》v'+item.version+' · ')}{item.location || (item.paragraph ? '第 '+item.paragraph+' 段' : '引用原文')}</small>
     <p>{item.text}</p>
   </blockquote>);
 }

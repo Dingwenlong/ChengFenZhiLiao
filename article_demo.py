@@ -23,5 +23,14 @@ def seed_demo(service):
     ], '文章演练')
     for contact in service.db.contacts():
         service.db.set_permission(contact['id'],'allowed','本地虚构演示许可')
-    service.articles.publish('轻行随身杯','轻行随身杯便于随身携带。标准价为 98 元。','product',source='演练手册')
-    service.articles.publish('到店提醒','{{姓名}}您好，您的到店预约时间是{{预约时间}}，地点是{{地点}}。','notice',source='演练手册')
+    product=service.articles.publish('轻行随身杯','轻行随身杯便于随身携带。标准价为 98 元。','product',source='演练手册')
+    notice=service.articles.publish('到店提醒','{{姓名}}，您的到店预约时间是{{预约时间}}，地点是{{地点}}。','notice',source='演练手册')
+    people=service.db.contacts()
+    for article,template in ((product,'product'),(notice,'appointment')):
+        assistant=next(a for a in service.assistants.list() if a['template']==template)
+        rows=[dict(contact_id=p['id'],params={} if template=='product' else
+                   {'姓名':p['name'],'预约时间':['周五下午两点','周六上午十点'][i],'地点':'东区门店'})
+              for i,p in enumerate(people)]
+        service.op_task_save(name=article['title']+' · 离线演练',article_id=article['id'],
+            article_version=article['version'],assistant_id=assistant['id'],goal=assistant['goal'],
+            caller_name='模拟服务中心',recipients=rows)

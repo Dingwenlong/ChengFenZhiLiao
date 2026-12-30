@@ -136,6 +136,7 @@ class Passage:
     header: tuple = ()
     section: tuple = ()
     line: int = 0
+    source: tuple = ()  # Optional (article id, title, version) for multi-article assistants.
 
     def is_price(self):
         return bool(AMOUNT.search(self.spoken) or (
@@ -305,12 +306,16 @@ class ArticleDialogue:
         citations = []
         for p in passages:
             for ref in (p.section,p.header,(p.line or p.number,p.raw)):
-                if ref and ref not in citations:
-                    citations.append(ref)
+                if ref:
+                    item = {'paragraph':ref[0], 'text':ref[1]}
+                    if p.source:
+                        item.update(article_id=p.source[0], title=p.source[1], version=p.source[2])
+                    if item not in citations:
+                        citations.append(item)
         plan = dict(turn_id=uuid.uuid4().hex, kind=kind, text=text, row=None,
                     end=kind in ('stop','opt_out','handoff'), declined=kind=='opt_out', withdraw=withdraw,
                     article_id=self.article['id'], version=self.article['version'], question=question,
-                    citations=[{'paragraph':number,'text':raw} for number,raw in citations])
+                    citations=citations)
         if quote:
             plan['quote'] = quote
         with self._lock:
@@ -351,7 +356,7 @@ class ArticleDialogue:
             return self._make('handoff', HANDOFF, question=question)
         if not text.endswith(('。','！','？','?','!')):
             text += '。'
-        self.context = [p.number for p in chosen]
+        self.context = [p.number for p in chosen if not p.source or p.source[0] == self.article['id']]
         self._context_passages = list(chosen)
         return self._make(kind, text, chosen, question)
 
@@ -488,6 +493,13 @@ class ArticleDialogue:
             return []
         return chosen
 
+    def _needs_handoff(self, phrase):
+        return bool(HUMAN.search(phrase))
+
+    def _guided_reply(self, question, phrase):
+        """Optional local guidance, only after terminal decisions and the price rules."""
+        return None
+
     def _reply(self, text, *, live=False, paragraph_ids=None):
         if not self.can_process():
             raise ValueError('文章、客户资料或本通授权已经变化。')
@@ -503,7 +515,7 @@ class ArticleDialogue:
             return self._stopped_plan(question)
         if not question:
             return self._make('handoff', HANDOFF)
-        if HUMAN.search(phrase):
+        if self._needs_handoff(phrase):
             return self._make('handoff', HANDOFF, question=question)
         if self.article['purpose']=='notice' and re.sub(r'[，,\s]','',phrase) in ACK:
             plan = self._make('ack','谢谢，收到您的反馈了。',question=question,quote=question)
@@ -523,6 +535,10 @@ class ArticleDialogue:
         self.price_pending = False
         self.price_subject = ''
         self.pending_tier = None
+        guided = self._guided_reply(question, phrase)
+        if guided is not None:
+            self.last_question = question
+            return guided
         topics = []
         if DURATION_QUESTION.search(phrase):
             topics.append(DURATION_FACT)

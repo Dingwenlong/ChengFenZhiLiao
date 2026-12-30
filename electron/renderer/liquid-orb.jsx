@@ -1,6 +1,6 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {Check,ChevronDown,X} from 'lucide-react';
-import {styleNames,stylePresets} from './orb/presets';
+import {styleNames} from './orb/presets';
 import {createPresetOrbStateConfiguration,resolveOrbStateParams} from './orb/orb-states';
 import {createOrbRenderer} from './orb/orb-renderer';
 import './liquid-orb.css';
@@ -23,7 +23,8 @@ export function storedStyle(){
 
 export function LiquidOrb({phase,styleName=storedStyle()}){
   const canvas=useRef(null);
-  const [ready,setReady]=useState(false);
+  // Gallery images have different framing. Only show one if live rendering is unavailable.
+  const [renderer,setRenderer]=useState(()=>navigator.gpu?'loading':'preview');
   const state=['idle','ended','handoff'].includes(phase)?'idle':'thinking';
   const settings=useMemo(()=>{
     const profile=createPresetOrbStateConfiguration(styleName);
@@ -35,12 +36,12 @@ export function LiquidOrb({phase,styleName=storedStyle()}){
   useEffect(()=>{
     if(!navigator.gpu)return;
     return createOrbRenderer({canvas:canvas.current,getTarget:()=>target.current,
-      onReady:()=>setReady(true),onError:()=>setReady(false)});
+      onReady:()=>setRenderer('webgpu'),onError:()=>setRenderer('preview')});
   },[]);
   return <div className="liquid-orb" data-style={styleName} data-state={state}
-      data-renderer={ready?'webgpu':'preview'} role="img" aria-label={titles[styleName]+' · 液态玻璃球'}
-      style={{'--orb-bg':stylePresets[styleName].canvasColor}}>
-    {!ready&&<img alt="" draggable="false" src={thumbnail(styleName)}/>}
+      data-renderer={renderer} role="img" aria-label={titles[styleName]+' · 液态玻璃球'}
+      style={{'--orb-bg':settings.params.canvasColor,'--orb-edge':settings.params.radius*100+'%'}}>
+    {renderer==='preview'&&<img alt="" draggable="false" src={thumbnail(styleName)}/>}
     <canvas ref={canvas} aria-hidden="true"/>
   </div>;
 }
@@ -78,7 +79,6 @@ export function OrbPicker({value,onChange}){
             <img alt="" src={thumbnail(name)} draggable="false"/><span>{titles[name]}{name===value&&<Check size={15}/>}</span>
           </button>)}
         </div>
-        <p>现场与模拟通话共用样式。切换样式不影响模型和音色。</p>
       </div>
     </dialog>}
   </>;
